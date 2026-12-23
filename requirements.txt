@@ -4,3 +4,4 @@ plotly
 sqlalchemy
 psycopg[binary]
 reportlab
+extra-streamlit-components
