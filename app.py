@@ -6,6 +6,8 @@ import plotly.express as px
 from sqlalchemy import create_engine, text
 import streamlit.components.v1 as components
 import secrets
+import hashlib
+import extra_streamlit_components as stx
 import io
 import json
 import logging
@@ -105,7 +107,28 @@ def get_db_engine():
 
 engine = get_db_engine()
 
+# --- "MANTER CONECTADO": bilhete (cookie) de 30 dias (item 43) ---
+# Troca do link permanente de acesso (primeira revisão, A2; ver
+# MUDANCAS.md, itens 35 e 43): em vez de uma chave eterna escrita no
+# endereço da página, o login por senha grava um bilhete DENTRO do
+# navegador da pessoa (cookie "saber_sessao", válido por 30 dias).
+# No banco fica só o RESUMO (hash SHA-256) do bilhete, na tabela
+# sessoes_lembrete — o bilhete em si nunca é guardado no banco.
+# Venceu o prazo, foi revogado ou a pessoa clicou em sair: o bilhete
+# para de valer e a entrada volta a ser e-mail e senha, que seguem
+# intactos (bcrypt) como entrada garantida.
+COOKIE_SESSAO_NOME = "saber_sessao"
+COOKIE_SESSAO_DIAS = 30
+
+cookie_manager = stx.CookieManager()
+
 # --- AUTENTICAÇÃO SEGURA ---
+# Item 43: garantir_chave_acesso e buscar_usuario_por_chave são LEGADO.
+# Nenhum caminho de login usa mais a chave_acesso (o link permanente foi
+# aposentado); as duas funções ficam definidas só para não mexer em nada
+# além do necessário — podem ser apagadas numa limpeza futura, junto com
+# a coluna, se o Diego aprovar. A coluna usuarios.chave_acesso NÃO foi
+# tocada.
 def garantir_chave_acesso(user_id):
     nova_chave = secrets.token_urlsafe(24)
     try:
@@ -143,6 +166,123 @@ def buscar_usuario_por_chave(chave_acesso):
     except Exception:
         return None
 
+# --- Sessões do "manter conectado" (item 43) ---
+def _agora_sp_sem_fuso():
+    # O banco guarda os horários sem fuso (mesmo padrão usado em
+    # dias_fechados): hora de São Paulo com o fuso retirado antes de
+    # gravar e de comparar.
+    return datetime.now(FUSO_SP).replace(tzinfo=None)
+
+def _garantir_tabela_sessoes():
+    # PASSO DE BANCO (item 43): a tabela do "manter conectado" é criada
+    # com "IF NOT EXISTS" no primeiro uso, igual à tabela de metas
+    # (item 27). Se o banco não aceitar, o bilhete simplesmente não é
+    # criado nem conferido, e o login por senha segue sozinho.
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS sessoes_lembrete (
+                    id SERIAL PRIMARY KEY,
+                    usuario_id INTEGER NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    criado_em TIMESTAMP NOT NULL,
+                    expira_em TIMESTAMP NOT NULL,
+                    revogado BOOLEAN NOT NULL DEFAULT FALSE
+                );
+            """))
+    except Exception:
+        pass
+
+def _hash_token_sessao(token_puro):
+    return hashlib.sha256(token_puro.encode("utf-8")).hexdigest()
+
+def criar_sessao_lembrete(user_id):
+    # Cria o bilhete de 30 dias logo depois de um login por senha que
+    # deu certo. Devolve (token_puro, expira_em, sessao_id) ou None se
+    # o banco falhar — nesse caso a pessoa continua logada nesta
+    # visita, só não fica "lembrada" na próxima.
+    try:
+        _garantir_tabela_sessoes()
+        token_puro = secrets.token_urlsafe(32)
+        agora = _agora_sp_sem_fuso()
+        expira = agora + timedelta(days=COOKIE_SESSAO_DIAS)
+        with engine.begin() as conn:
+            res = conn.execute(text("""
+                INSERT INTO sessoes_lembrete (usuario_id, token_hash, criado_em, expira_em)
+                VALUES (:uid, :th, :agora, :expira)
+                RETURNING id;
+            """), {"uid": user_id, "th": _hash_token_sessao(token_puro), "agora": agora, "expira": expira}).fetchone()
+        return token_puro, expira, (res[0] if res else None)
+    except Exception:
+        logger.exception("Falha de banco ao criar a sessão de 'manter conectado'.")
+        return None
+
+def buscar_usuario_por_token_sessao(token_puro):
+    # Entrada silenciosa pelo bilhete: confere o resumo do token contra
+    # as sessões NÃO revogadas e dentro do prazo. Devolve o mesmo
+    # formato de usuário do login por senha, mais o "_sessao_id" da
+    # sessão que abriu a porta (para o botão "Sair" revogar esta).
+    if not token_puro:
+        return None
+    try:
+        _garantir_tabela_sessoes()
+        with engine.connect() as conn:
+            res = conn.execute(text("""
+                SELECT u.id, u.email, u.nome, u.ativo, u.chave_acesso, s.id
+                FROM sessoes_lembrete s
+                JOIN usuarios u ON u.id = s.usuario_id
+                WHERE s.token_hash = :th
+                  AND s.revogado = FALSE
+                  AND s.expira_em > :agora
+                LIMIT 1;
+            """), {"th": _hash_token_sessao(token_puro), "agora": _agora_sp_sem_fuso()}).fetchone()
+            if res:
+                return {
+                    "id": res[0],
+                    "email": res[1],
+                    "nome": res[2],
+                    "ativo": bool(res[3]),
+                    "chave_acesso": res[4],
+                    "_sessao_id": res[5]
+                }
+            return None
+    except Exception:
+        logger.exception("Falha de banco ao conferir a sessão de 'manter conectado'.")
+        return None
+
+def revogar_sessao_lembrete(sessao_id):
+    # Revoga UMA sessão (a deste navegador) — é o que o "Sair" faz.
+    if not sessao_id:
+        return
+    try:
+        _garantir_tabela_sessoes()
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE sessoes_lembrete SET revogado = TRUE WHERE id = :sid;
+            """), {"sid": sessao_id})
+    except Exception:
+        logger.exception("Falha de banco ao revogar a sessão de 'manter conectado'.")
+
+def revogar_todas_sessoes_lembrete(user_id):
+    # Revoga TODAS as sessões do usuário de uma vez — é o botão
+    # "Sair de todos os aparelhos", o cancelamento que o link
+    # permanente não permitia fazer.
+    try:
+        _garantir_tabela_sessoes()
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE sessoes_lembrete SET revogado = TRUE
+                WHERE usuario_id = :uid AND revogado = FALSE;
+            """), {"uid": user_id})
+    except Exception:
+        logger.exception("Falha de banco ao revogar todas as sessões de 'manter conectado'.")
+
+def _apagar_cookie_sessao():
+    try:
+        cookie_manager.delete(COOKIE_SESSAO_NOME)
+    except Exception:
+        pass
+
 def autenticar_usuario_senha(email_digitado, senha_digitada):
     # Segurança A1: o login aceita SOMENTE a senha guardada com bcrypt
     # (crypt). A comparação com a senha em texto puro (OR senha_hash =
@@ -171,8 +311,12 @@ def autenticar_usuario_senha(email_digitado, senha_digitada):
                     "ativo": bool(result[3]),
                     "chave_acesso": result[4]
                 }
-                if not user_dict["chave_acesso"]:
-                    user_dict["chave_acesso"] = garantir_chave_acesso(user_dict["id"])
+                # Item 43: a chave_acesso não é mais gerada nem usada.
+                # Quem mantém a pessoa logada ao recarregar é o bilhete
+                # de 30 dias (tabela sessoes_lembrete), criado no login
+                # em verificar_login. O campo segue no dicionário só
+                # para manter o formato de usuário que o resto do
+                # arquivo já conhecia.
                 return user_dict
             return None
     except Exception:
@@ -256,22 +400,39 @@ def verificar_login():
     if "usuario_logado" not in st.session_state:
         st.session_state["usuario_logado"] = None
 
-    chave_url = st.query_params.get("acesso")
-    if chave_url and st.session_state["usuario_logado"] is None:
-        user_chave = buscar_usuario_por_chave(chave_url)
-        if user_chave:
-            if user_chave["ativo"]:
-                st.session_state["usuario_logado"] = user_chave
-                return True
-            else:
-                st.error("⛔ Sua assinatura está inativa ou cancelada.")
-                st.stop()
-        else:
-            st.error("⚠️ Link de acesso inválido ou expirado.")
-            st.query_params.clear()
-
     if st.session_state["usuario_logado"] is not None:
         return True
+
+    # "Manter conectado" (item 43): sem usuário na sessão, tenta o
+    # bilhete guardado no navegador. A tentativa acontece NO MÁXIMO uma
+    # vez por sessão de verdade: o CookieManager pode devolver o
+    # dicionário de cookies vazio na primeira passada (o componente
+    # ainda está carregando), então a tentativa só é dada por feita
+    # quando um token aparece — e esta função NUNCA chama rerun por
+    # causa do cookie (sem loop). Sem token, nenhuma consulta ao banco
+    # é feita. Achou sessão válida e não revogada: entra em silêncio.
+    # Não achou: cai na tela de login normal logo abaixo, que é a
+    # entrada garantida. O antigo login pelo endereço (?acesso=...)
+    # foi removido: endereço antigo com a chave não entra mais.
+    if not st.session_state.get("_cookie_sessao_resolvido"):
+        token_cookie = None
+        try:
+            todos_cookies = cookie_manager.get_all()
+            if todos_cookies:
+                token_cookie = todos_cookies.get(COOKIE_SESSAO_NOME)
+        except Exception:
+            token_cookie = None
+        if token_cookie:
+            st.session_state["_cookie_sessao_resolvido"] = True
+            user_cookie = buscar_usuario_por_token_sessao(token_cookie)
+            if user_cookie:
+                if user_cookie["ativo"]:
+                    st.session_state["usuario_logado"] = user_cookie
+                    st.session_state["_sessao_lembrete_id"] = user_cookie.get("_sessao_id")
+                    return True
+                else:
+                    st.error("⛔ Sua assinatura está inativa ou cancelada.")
+                    st.stop()
 
     col_vazia1, col_centro, col_vazia2 = st.columns([1, 2.5, 1])
     with col_centro:
@@ -303,8 +464,19 @@ def verificar_login():
                                 st.error("⛔ Sua assinatura está inativa.")
                             else:
                                 st.session_state["usuario_logado"] = dados_user
-                                if dados_user.get("chave_acesso"):
-                                    st.query_params["acesso"] = dados_user["chave_acesso"]
+                                # Item 43: em vez de escrever a chave no
+                                # endereço da página, grava o bilhete de
+                                # 30 dias dentro do navegador. Se a
+                                # criação do bilhete falhar, o login
+                                # desta visita continua valendo igual.
+                                nova_sessao = criar_sessao_lembrete(dados_user["id"])
+                                if nova_sessao:
+                                    token_novo, expira_novo, sessao_id_nova = nova_sessao
+                                    st.session_state["_sessao_lembrete_id"] = sessao_id_nova
+                                    try:
+                                        cookie_manager.set(COOKIE_SESSAO_NOME, token_novo, expires_at=expira_novo)
+                                    except Exception:
+                                        logger.exception("Falha ao gravar o cookie de 'manter conectado'.")
                                 st.rerun()
                         else:
                             _registrar_erro_login(email_input)
@@ -318,10 +490,9 @@ if not verificar_login():
 usuario_atual = st.session_state["usuario_logado"]
 USUARIO_ID = usuario_atual["id"]
 NOME_EXIBICAO = usuario_atual["nome"] if usuario_atual["nome"] else usuario_atual["email"]
-CHAVE_ACESSO = usuario_atual.get("chave_acesso", "")
-
-if CHAVE_ACESSO and st.query_params.get("acesso") != CHAVE_ACESSO:
-    st.query_params["acesso"] = CHAVE_ACESSO
+# Item 43: a chave de acesso não é mais escrita no endereço da página.
+# Quem mantém a pessoa logada ao recarregar ou reabrir é o bilhete de
+# 30 dias (cookie "saber_sessao"), conferido em verificar_login.
 
 # C12 (auditoria 2): o "ativo" era conferido só no login — quem era desativado
 # com a sessão aberta continuava usando até sair. Agora, a cada abertura do
@@ -358,7 +529,7 @@ def modal_alterar_senha(user_id):
                     st.error(msg)
 
 # Barra Superior
-c_titulo, c_senha, c_sair = st.columns([5.0, 1.4, 1.0])
+c_titulo, c_senha, c_todos, c_sair = st.columns([4.2, 1.3, 1.9, 0.9])
 with c_titulo:
     st.title("🚗 Saber Uber99")
     st.caption(f"👤 Conectado como: **{NOME_EXIBICAO}**")
@@ -366,13 +537,32 @@ with c_senha:
     st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
     if st.button("🔑 Alterar Senha", use_container_width=True):
         modal_alterar_senha(USUARIO_ID)
-with c_sair:
+with c_todos:
     st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
-    if st.button("🚪 Sair", use_container_width=True):
-        st.query_params.clear()
+    if st.button("🔒 Sair de todos os aparelhos", use_container_width=True):
+        # Item 43: cancela TODOS os bilhetes do usuário no banco (todos
+        # os navegadores param de entrar sozinhos), apaga o cookie
+        # deste navegador e desloga. A próxima entrada, em qualquer
+        # aparelho, volta a pedir e-mail e senha.
+        revogar_todas_sessoes_lembrete(USUARIO_ID)
+        _apagar_cookie_sessao()
         st.session_state["usuario_logado"] = None
         st.session_state["tela_atual"] = "inicio"
         st.session_state.pop("confirmar_fechar_turno_anterior", None)
+        st.session_state.pop("_sessao_lembrete_id", None)
+        st.rerun()
+with c_sair:
+    st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
+    if st.button("🚪 Sair", use_container_width=True):
+        # Item 43: sair também cancela o bilhete DESTE navegador —
+        # revoga a sessão no banco e apaga o cookie. (Antes, o "Sair"
+        # não invalidava a chave do link; agora invalida.)
+        revogar_sessao_lembrete(st.session_state.get("_sessao_lembrete_id"))
+        _apagar_cookie_sessao()
+        st.session_state["usuario_logado"] = None
+        st.session_state["tela_atual"] = "inicio"
+        st.session_state.pop("confirmar_fechar_turno_anterior", None)
+        st.session_state.pop("_sessao_lembrete_id", None)
         st.rerun()
 
 # Nomenclaturas
