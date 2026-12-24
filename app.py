@@ -7,6 +7,7 @@ from sqlalchemy import create_engine, text
 import streamlit.components.v1 as components
 import secrets
 import hashlib
+from decimal import Decimal
 import extra_streamlit_components as stx
 import io
 import json
@@ -123,48 +124,13 @@ COOKIE_SESSAO_DIAS = 30
 cookie_manager = stx.CookieManager()
 
 # --- AUTENTICAÇÃO SEGURA ---
-# Item 43: garantir_chave_acesso e buscar_usuario_por_chave são LEGADO.
-# Nenhum caminho de login usa mais a chave_acesso (o link permanente foi
-# aposentado); as duas funções ficam definidas só para não mexer em nada
-# além do necessário — podem ser apagadas numa limpeza futura, junto com
-# a coluna, se o Diego aprovar. A coluna usuarios.chave_acesso NÃO foi
-# tocada.
-def garantir_chave_acesso(user_id):
-    nova_chave = secrets.token_urlsafe(24)
-    try:
-        with engine.begin() as conn:
-            conn.execute(text("""
-                UPDATE usuarios 
-                SET chave_acesso = :k 
-                WHERE id = :uid AND chave_acesso IS NULL;
-            """), {"k": nova_chave, "uid": user_id})
-        return nova_chave
-    except Exception:
-        return None
-
-def buscar_usuario_por_chave(chave_acesso):
-    if not chave_acesso:
-        return None
-    try:
-        with engine.connect() as conn:
-            query = text("""
-                SELECT id, email, nome, ativo, chave_acesso
-                FROM usuarios 
-                WHERE chave_acesso = :chave
-                LIMIT 1;
-            """)
-            result = conn.execute(query, {"chave": chave_acesso.strip()}).fetchone()
-            if result:
-                return {
-                    "id": result[0],
-                    "email": result[1],
-                    "nome": result[2],
-                    "ativo": bool(result[3]),
-                    "chave_acesso": result[4]
-                }
-            return None
-    except Exception:
-        return None
+# Revisão de isolamento (V3): as funções do link permanente
+# (garantir_chave_acesso e buscar_usuario_por_chave), que o item 43
+# tinha mantido definidas como legado sem nenhum caminho de login
+# chamá-las, foram APAGADAS — conferido por leitura do arquivo inteiro
+# que nada as chamava. A coluna usuarios.chave_acesso continua
+# existindo no banco, mas nenhum código a lê nem escreve mais; apagar
+# a coluna do banco é um passo separado, se o Diego quiser.
 
 # --- Sessões do "manter conectado" (item 43) ---
 def _agora_sp_sem_fuso():
@@ -228,7 +194,7 @@ def buscar_usuario_por_token_sessao(token_puro):
         _garantir_tabela_sessoes()
         with engine.connect() as conn:
             res = conn.execute(text("""
-                SELECT u.id, u.email, u.nome, u.ativo, u.chave_acesso, s.id
+                SELECT u.id, u.email, u.nome, u.ativo, s.id
                 FROM sessoes_lembrete s
                 JOIN usuarios u ON u.id = s.usuario_id
                 WHERE s.token_hash = :th
@@ -242,24 +208,27 @@ def buscar_usuario_por_token_sessao(token_puro):
                     "email": res[1],
                     "nome": res[2],
                     "ativo": bool(res[3]),
-                    "chave_acesso": res[4],
-                    "_sessao_id": res[5]
+                    "_sessao_id": res[4]
                 }
             return None
     except Exception:
         logger.exception("Falha de banco ao conferir a sessão de 'manter conectado'.")
         return None
 
-def revogar_sessao_lembrete(sessao_id):
+def revogar_sessao_lembrete(sessao_id, user_id):
     # Revoga UMA sessão (a deste navegador) — é o que o "Sair" faz.
-    if not sessao_id:
+    # Revisão de isolamento (V2): a condição confere o id da sessão E o
+    # dono dela juntos, como em todas as outras operações do arquivo —
+    # era a única operação de banco sem o filtro de usuário. Sem o dono
+    # certo, a revogação simplesmente não casa nenhuma linha.
+    if not sessao_id or not user_id:
         return
     try:
         _garantir_tabela_sessoes()
         with engine.begin() as conn:
             conn.execute(text("""
-                UPDATE sessoes_lembrete SET revogado = TRUE WHERE id = :sid;
-            """), {"sid": sessao_id})
+                UPDATE sessoes_lembrete SET revogado = TRUE WHERE id = :sid AND usuario_id = :uid;
+            """), {"sid": sessao_id, "uid": user_id})
     except Exception:
         logger.exception("Falha de banco ao revogar a sessão de 'manter conectado'.")
 
@@ -277,6 +246,62 @@ def revogar_todas_sessoes_lembrete(user_id):
     except Exception:
         logger.exception("Falha de banco ao revogar todas as sessões de 'manter conectado'.")
 
+def _garantir_coluna_carimbo_revogacao():
+    # PASSO DE BANCO (auditoria 3, item A3-04): a coluna do carimbo de
+    # revogação total é criada com "IF NOT EXISTS" no primeiro uso,
+    # igual às colunas dos itens 11 e 28. Se o banco não aceitar, o
+    # "Sair de todos os aparelhos" segue cancelando os bilhetes como
+    # no item 43 — só não derruba as sessões que já estavam abertas.
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS sessoes_revogadas_em TIMESTAMP"))
+    except Exception:
+        pass
+
+def registrar_revogacao_total_sessoes(user_id):
+    # Auditoria 3, item A3-04: grava no banco o carimbo "os bilhetes
+    # foram revogados nesta hora". É esse carimbo que permite derrubar
+    # a sessão que JÁ estava aberta em outro aparelho quando o botão
+    # "Sair de todos os aparelhos" foi clicado: revogar o bilhete, só,
+    # impedia a próxima entrada, mas não fechava a sessão em uso.
+    try:
+        _garantir_coluna_carimbo_revogacao()
+        with engine.begin() as conn:
+            conn.execute(text("""
+                UPDATE usuarios SET sessoes_revogadas_em = :agora WHERE id = :uid;
+            """), {"agora": _agora_sp_sem_fuso(), "uid": user_id})
+    except Exception:
+        logger.exception("Falha de banco ao registrar o carimbo de revogação total das sessões.")
+
+def buscar_carimbo_revogacao_sessoes(user_id):
+    # Devolve o carimbo da última revogação total, ou None se nunca
+    # houve. Se a consulta falhar (inclusive se a coluna ainda não
+    # existir), devolve None: erro de banco não pode derrubar quem
+    # está usando — mesmo critério da reconferência do item C12.
+    try:
+        with engine.connect() as conn:
+            res = conn.execute(
+                text("SELECT sessoes_revogadas_em FROM usuarios WHERE id = :uid LIMIT 1;"),
+                {"uid": user_id}
+            ).fetchone()
+            return res[0] if res else None
+    except Exception:
+        return None
+
+def _remover_coluna_chave_acesso():
+    # PASSO DE BANCO (limpeza do programa): a coluna morta do link
+    # permanente (usuarios.chave_acesso) é removida com "DROP COLUMN
+    # IF EXISTS" — o código não a lê nem escreve desde o item 49 da
+    # revisão de isolamento, e o bilhete de 30 dias do item 43 é quem
+    # mantém a pessoa logada. A remoção roda uma vez por sessão, logo
+    # depois do login (ver a chamada no corpo principal). Se o banco
+    # não aceitar, nada quebra: a coluna continua lá, sem uso.
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE usuarios DROP COLUMN IF EXISTS chave_acesso"))
+    except Exception:
+        pass
+
 def _apagar_cookie_sessao():
     try:
         cookie_manager.delete(COOKIE_SESSAO_NOME)
@@ -289,10 +314,18 @@ def autenticar_usuario_senha(email_digitado, senha_digitada):
     # :senha) foi retirada — quem ainda tiver a senha antiga gravada sem
     # criptografia NÃO consegue mais entrar e precisa de redefinição
     # feita pelo administrador (ver MUDANCAS.md, item 31).
+    # Auditoria 3, item A3-09: a função devolve uma TUPLA
+    # (usuario_ou_None, falhou_banco). Antes, falha de banco e senha
+    # errada voltavam com o mesmo sinal (None) — e quem chamava contava
+    # a queda do banco como "senha errada" na trava de tentativas:
+    # cinco tentativas com a senha CERTA durante uma instabilidade
+    # bloqueavam o e-mail por 10 minutos. Agora os três resultados são
+    # distintos: entrou (dicionário, False), senha errada (None, False)
+    # e banco falhou (None, True).
     try:
         with engine.connect() as conn:
             query = text("""
-                SELECT id, email, nome, ativo, chave_acesso
+                SELECT id, email, nome, ativo
                 FROM usuarios 
                 WHERE LOWER(email) = LOWER(:email) 
                   AND senha_hash = crypt(:senha, senha_hash)
@@ -308,21 +341,19 @@ def autenticar_usuario_senha(email_digitado, senha_digitada):
                     "id": result[0],
                     "email": result[1],
                     "nome": result[2],
-                    "ativo": bool(result[3]),
-                    "chave_acesso": result[4]
+                    "ativo": bool(result[3])
                 }
-                # Item 43: a chave_acesso não é mais gerada nem usada.
-                # Quem mantém a pessoa logada ao recarregar é o bilhete
-                # de 30 dias (tabela sessoes_lembrete), criado no login
-                # em verificar_login. O campo segue no dicionário só
-                # para manter o formato de usuário que o resto do
-                # arquivo já conhecia.
-                return user_dict
-            return None
+                # Item 43: quem mantém a pessoa logada ao recarregar é
+                # o bilhete de 30 dias (tabela sessoes_lembrete),
+                # criado no login em verificar_login. (A chave_acesso
+                # do link permanente saiu do dicionário na limpeza da
+                # revisão de isolamento, item V3.)
+                return user_dict, False
+            return None, False
     except Exception:
         logger.exception("Falha de banco ao autenticar usuário.")
         st.error("Não foi possível entrar agora. Verifique sua conexão e tente novamente.")
-        return None
+        return None, True
 
 def atualizar_senha_usuario(user_id, senha_atual, nova_senha):
     # Segurança A1: a conferência da senha atual também é só com bcrypt,
@@ -353,16 +384,41 @@ def atualizar_senha_usuario(user_id, senha_atual, nova_senha):
 # Proteção contra tentativa repetida de senha (segurança M1):
 # a contagem de erros fica na memória do servidor (st.cache_resource),
 # valendo para todas as sessões deste processo — não só para a aba de
-# quem está tentando. Depois de 5 erros seguidos no mesmo e-mail, aquele
-# e-mail fica 10 minutos sem conseguir entrar, nem com a senha certa.
+# quem está tentando. Depois de 5 erros seguidos, a entrada fica 10
+# minutos sem conseguir entrar, nem com a senha certa.
 # Se o servidor reiniciar, a contagem zera: limitação aceita, pelo
 # tamanho do sistema (a alternativa seria tabela nova no banco).
+# Revisão de isolamento (V5): a contagem era SÓ por e-mail — quem
+# soubesse o e-mail de outra pessoa podia errar a senha dela 5 vezes
+# de propósito e travar a entrada dela por 10 minutos. Agora a chave
+# da contagem é e-mail + aparelho/rede de quem está tentando, quando
+# o Streamlit entrega essa informação: o erro de um aparelho trava
+# aquele e-mail NAQUELE aparelho, e a pessoa entra normal do aparelho
+# dela. Sem a informação do aparelho, a contagem volta a ser só por
+# e-mail, exatamente como era (proteção contra invasão mantida).
 @st.cache_resource
 def _registro_tentativas_login():
     return {}
 
+def _identificacao_aparelho_login():
+    # Primeiro IP do cabeçalho X-Forwarded-For da conexão, quando o
+    # Streamlit o expõe (st.context.headers). Qualquer falha ou
+    # ausência devolve None — e a chave cai para o modo antigo.
+    try:
+        cabecalhos = st.context.headers
+        encaminhado = cabecalhos.get("X-Forwarded-For") or cabecalhos.get("x-forwarded-for")
+        if encaminhado:
+            return encaminhado.split(",")[0].strip()
+    except Exception:
+        pass
+    return None
+
+def _chave_tentativas_login(email_norm):
+    aparelho = _identificacao_aparelho_login()
+    return f"{email_norm}|{aparelho}" if aparelho else email_norm
+
 def _login_bloqueado_segundos(email_norm):
-    reg = _registro_tentativas_login().get(email_norm)
+    reg = _registro_tentativas_login().get(_chave_tentativas_login(email_norm))
     if not reg or not reg.get("bloqueado_ate"):
         return 0
     restante = (reg["bloqueado_ate"] - datetime.now(FUSO_SP)).total_seconds()
@@ -370,21 +426,28 @@ def _login_bloqueado_segundos(email_norm):
 
 def _registrar_erro_login(email_norm):
     reg = _registro_tentativas_login()
-    atual = reg.get(email_norm, {"erros": 0, "bloqueado_ate": None})
+    chave = _chave_tentativas_login(email_norm)
+    atual = reg.get(chave, {"erros": 0, "bloqueado_ate": None})
     atual["erros"] += 1
     if atual["erros"] >= 5:
         atual["bloqueado_ate"] = datetime.now(FUSO_SP) + timedelta(minutes=10)
         atual["erros"] = 0
         logger.warning("Login bloqueado por 10 minutos após 5 senhas erradas seguidas: %s", email_norm)
-    reg[email_norm] = atual
+    reg[chave] = atual
 
 def _limpar_erros_login(email_norm):
-    _registro_tentativas_login().pop(email_norm, None)
+    _registro_tentativas_login().pop(_chave_tentativas_login(email_norm), None)
 
-def verificar_usuario_ativo_banco(user_id):
-    # Reconferência de assinatura durante a sessão (auditoria 2, item C12):
-    # devolve True/False do campo "ativo" no banco. Se a consulta falhar,
-    # devolve True — erro de conexão não pode derrubar quem está usando.
+@st.cache_data(ttl=60)
+def _verificar_usuario_ativo_banco_cache(user_id):
+    # Reconferência de assinatura durante a sessão (auditoria 2, item C12)
+    # com cache curto (auditoria 3, item A3-13): sem cache, CADA toque em
+    # qualquer botão pagava uma consulta ao banco só para perguntar
+    # "continua ativo?". Com 60 segundos de cache, a proteção continua
+    # valendo (assinatura cancelada derruba em até um minuto) e os toques
+    # param de repetir a consulta. A semântica é a mesma de antes: se a
+    # consulta falhar, devolve True — erro de conexão não pode derrubar
+    # quem está usando.
     try:
         with engine.connect() as conn:
             res = conn.execute(
@@ -394,6 +457,11 @@ def verificar_usuario_ativo_banco(user_id):
             return bool(res[0]) if res else False
     except Exception:
         return True
+
+def verificar_usuario_ativo_banco(user_id):
+    # Porta de entrada (A3-13): mesma assinatura de antes, por cima da
+    # função cacheada de 60 segundos.
+    return _verificar_usuario_ativo_banco_cache(user_id)
 
 # --- VERIFICAÇÃO DE LOGIN STRICT ---
 def verificar_login():
@@ -429,6 +497,30 @@ def verificar_login():
                 if user_cookie["ativo"]:
                     st.session_state["usuario_logado"] = user_cookie
                     st.session_state["_sessao_lembrete_id"] = user_cookie.get("_sessao_id")
+                    # A3-04: a hora deste login fica registrada; é ela
+                    # que a conferência do carimbo de revogação total
+                    # compara a cada abertura.
+                    st.session_state["_login_em"] = _agora_sp_sem_fuso()
+                    # Auditoria 3, item A3-11: o bilhete GIRA a cada
+                    # entrada silenciosa — um bilhete novo é criado,
+                    # gravado no navegador e o bilhete usado é revogado.
+                    # Bilhete copiado morre no primeiro uso seguinte de
+                    # qualquer um dos lados, e quem usa todo dia nunca é
+                    # deslogado no dia 30. A sessão nova é criada
+                    # PRIMEIRO: se a criação falhar, o bilhete antigo
+                    # segue valendo nesta visita (ninguém é deslogado
+                    # por causa da rotação).
+                    sessao_usada_id = user_cookie.get("_sessao_id")
+                    nova_sessao_rot = criar_sessao_lembrete(user_cookie["id"])
+                    if nova_sessao_rot:
+                        token_rot, expira_rot, sessao_id_rot = nova_sessao_rot
+                        try:
+                            cookie_manager.set(COOKIE_SESSAO_NOME, token_rot, expires_at=expira_rot)
+                            st.session_state["_sessao_lembrete_id"] = sessao_id_rot
+                            if sessao_usada_id:
+                                revogar_sessao_lembrete(sessao_usada_id, user_cookie["id"])
+                        except Exception:
+                            logger.exception("Falha ao gravar o cookie na rotação do bilhete de 'manter conectado'.")
                     return True
                 else:
                     st.error("⛔ Sua assinatura está inativa ou cancelada.")
@@ -457,13 +549,19 @@ def verificar_login():
                         espera_min = max(1, (espera_seg + 59) // 60)
                         st.error(f"⛔ Muitas tentativas com a senha errada. Aguarde {espera_min} minuto(s) e tente de novo.")
                     else:
-                        dados_user = autenticar_usuario_senha(email_input, senha_input)
+                        # Auditoria 3, item A3-09: a autenticação agora
+                        # separa "senha errada" de "banco falhou" — a
+                        # trava de tentativas só anda no primeiro caso.
+                        dados_user, falhou_banco_login = autenticar_usuario_senha(email_input, senha_input)
                         if dados_user:
                             _limpar_erros_login(email_input)
                             if not dados_user["ativo"]:
                                 st.error("⛔ Sua assinatura está inativa.")
                             else:
                                 st.session_state["usuario_logado"] = dados_user
+                                # A3-04: registra a hora deste login (a
+                                # conferência do carimbo compara com ela).
+                                st.session_state["_login_em"] = _agora_sp_sem_fuso()
                                 # Item 43: em vez de escrever a chave no
                                 # endereço da página, grava o bilhete de
                                 # 30 dias dentro do navegador. Se a
@@ -478,6 +576,12 @@ def verificar_login():
                                     except Exception:
                                         logger.exception("Falha ao gravar o cookie de 'manter conectado'.")
                                 st.rerun()
+                        elif falhou_banco_login:
+                            # A3-09: o banco falhou — a função de
+                            # autenticação já mostrou o aviso de conexão.
+                            # Não conta como senha errada na trava e não
+                            # mostra "e-mail ou senha incorretos".
+                            pass
                         else:
                             _registrar_erro_login(email_input)
                             st.error("E-mail ou senha incorretos.")
@@ -494,14 +598,43 @@ NOME_EXIBICAO = usuario_atual["nome"] if usuario_atual["nome"] else usuario_atua
 # Quem mantém a pessoa logada ao recarregar ou reabrir é o bilhete de
 # 30 dias (cookie "saber_sessao"), conferido em verificar_login.
 
+# Limpeza do programa: a coluna morta usuarios.chave_acesso (do link
+# permanente aposentado) é removida do banco uma vez por sessão, logo
+# depois do login — o código não a lê nem escreve desde o item 49.
+if not st.session_state.get("_migracao_chave_acesso_feita"):
+    _remover_coluna_chave_acesso()
+    st.session_state["_migracao_chave_acesso_feita"] = True
+
 # C12 (auditoria 2): o "ativo" era conferido só no login — quem era desativado
 # com a sessão aberta continuava usando até sair. Agora, a cada abertura do
 # sistema, a assinatura é reconferida no banco; inativa, a sessão cai na hora.
 if not verificar_usuario_ativo_banco(USUARIO_ID):
     st.error("⛔ Sua assinatura está inativa ou cancelada.")
-    st.session_state["usuario_logado"] = None
+    # Auditoria 3, item A3-03: a queda por assinatura inativa também
+    # apaga a sessão inteira deste navegador, pelo mesmo motivo dos
+    # botões de sair — nada de quem saiu fica guardado na aba.
+    for _chave_sessao in list(st.session_state.keys()):
+        del st.session_state[_chave_sessao]
     st.query_params.clear()
     st.stop()
+
+# A3-04 (auditoria 3): na mesma reconferência do C12, cai também a
+# sessão cujo login é ANTERIOR ao carimbo da última vez que o botão
+# "Sair de todos os aparelhos" foi clicado — é assim que o botão
+# derruba quem já estava dentro em outro aparelho, e não só impede a
+# próxima entrada. Quem entrou depois do carimbo (o login novo de
+# quem clicou, inclusive) segue normalmente. Sessão sem a hora do
+# login registrada conta como anterior ao carimbo.
+_carimbo_revogacao = buscar_carimbo_revogacao_sessoes(USUARIO_ID)
+if _carimbo_revogacao is not None:
+    _login_em = st.session_state.get("_login_em")
+    if _login_em is None or _login_em < _carimbo_revogacao:
+        st.error("🔒 Esta sessão foi encerrada pelo botão **Sair de todos os aparelhos**. Entre de novo com e-mail e senha.")
+        # Auditoria 3, item A3-03: a queda pelo carimbo também apaga
+        # a sessão inteira deste navegador, como nos botões de sair.
+        for _chave_sessao in list(st.session_state.keys()):
+            del st.session_state[_chave_sessao]
+        st.stop()
 
 @st.dialog("🔑 Alterar Senha")
 def modal_alterar_senha(user_id):
@@ -523,6 +656,16 @@ def modal_alterar_senha(user_id):
             else:
                 ok, msg = atualizar_senha_usuario(user_id, s_atual, s_nova)
                 if ok:
+                    # Auditoria 3, item A3-02: trocar a senha cancela
+                    # TODOS os bilhetes do "manter conectado" — nenhum
+                    # aparelho continua entrando sozinho com bilhete
+                    # antigo — e apaga o cookie deste navegador. Esta
+                    # sessão segue aberta nesta visita; ao recarregar
+                    # ou reabrir, o sistema volta a pedir e-mail e a
+                    # SENHA NOVA, e esse login novo cria um bilhete novo.
+                    revogar_todas_sessoes_lembrete(user_id)
+                    _apagar_cookie_sessao()
+                    st.session_state.pop("_sessao_lembrete_id", None)
                     st.session_state["msg_sucesso"] = "Senha atualizada com sucesso!"
                     st.rerun()
                 else:
@@ -544,12 +687,19 @@ with c_todos:
         # os navegadores param de entrar sozinhos), apaga o cookie
         # deste navegador e desloga. A próxima entrada, em qualquer
         # aparelho, volta a pedir e-mail e senha.
+        # Auditoria 3, item A3-04: também grava o carimbo da revogação
+        # no banco, para derrubar as sessões que já estavam abertas em
+        # outros aparelhos — elas caem na reconferência que roda a
+        # cada abertura, junto da do item C12.
         revogar_todas_sessoes_lembrete(USUARIO_ID)
+        registrar_revogacao_total_sessoes(USUARIO_ID)
         _apagar_cookie_sessao()
-        st.session_state["usuario_logado"] = None
-        st.session_state["tela_atual"] = "inicio"
-        st.session_state.pop("confirmar_fechar_turno_anterior", None)
-        st.session_state.pop("_sessao_lembrete_id", None)
+        # Auditoria 3, item A3-03: sair apaga TUDO o que a sessão
+        # guardou neste navegador (cópia completa, PDF gerado, avisos
+        # e o que mais estiver na memória) — outra conta que entre na
+        # mesma aba não encontra nada de quem saiu.
+        for _chave_sessao in list(st.session_state.keys()):
+            del st.session_state[_chave_sessao]
         st.rerun()
 with c_sair:
     st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
@@ -557,12 +707,12 @@ with c_sair:
         # Item 43: sair também cancela o bilhete DESTE navegador —
         # revoga a sessão no banco e apaga o cookie. (Antes, o "Sair"
         # não invalidava a chave do link; agora invalida.)
-        revogar_sessao_lembrete(st.session_state.get("_sessao_lembrete_id"))
+        revogar_sessao_lembrete(st.session_state.get("_sessao_lembrete_id"), USUARIO_ID)
         _apagar_cookie_sessao()
-        st.session_state["usuario_logado"] = None
-        st.session_state["tela_atual"] = "inicio"
-        st.session_state.pop("confirmar_fechar_turno_anterior", None)
-        st.session_state.pop("_sessao_lembrete_id", None)
+        # Auditoria 3, item A3-03: idem o botão ao lado — a sessão
+        # inteira é apagada, não só o usuário logado e a tela.
+        for _chave_sessao in list(st.session_state.keys()):
+            del st.session_state[_chave_sessao]
         st.rerun()
 
 # Nomenclaturas
@@ -613,6 +763,31 @@ def converter_valor(texto):
     except ValueError:
         return -1.0
 
+def somar_dinheiro(valores):
+    # Limpeza interna (dinheiro em Decimal): somar dinheiro em float
+    # acumula erro de centavos (0,1 + 0,2 não é exatamente 0,3 em
+    # binário). Aqui cada valor vira Decimal pelo seu texto — o texto
+    # de um valor de 2 casas é o próprio valor — e a soma sai exata.
+    # O resultado volta como float para o resto do sistema, então
+    # nenhum número exibido muda (as telas já mostram 2 casas) e
+    # nenhum outro cálculo precisa mudar de tipo.
+    total = Decimal("0")
+    for v in valores:
+        try:
+            if v is None or pd.isnull(v):
+                continue
+            total += Decimal(str(float(v)))
+        except Exception:
+            continue
+    return float(total)
+
+def diferenca_dinheiro(a, b):
+    # a - b em Decimal, devolvida como float (ver somar_dinheiro).
+    try:
+        return float(Decimal(str(float(a))) - Decimal(str(float(b))))
+    except Exception:
+        return float(a) - float(b)
+
 def converter_hora(texto):
     # Hora opcional do turno (auditoria 2, item N9): "7:30" ou "07:30" viram
     # objeto time; campo vazio ou inválido devolve None (sem hora, sem cálculo).
@@ -641,6 +816,18 @@ def formata_hora(hora_val):
     except Exception:
         return str(hora_val)[:5]
 
+def hora_para_campo(valor):
+    # Auditoria 3, item A3-06: prepara o valor inicial do campo de
+    # SELEÇÃO de horário (st.time_input) do modal de edição de turno.
+    # A hora gravada no banco volta como objeto time; o caminho por
+    # formata_hora + converter_hora normaliza qualquer formato que o
+    # banco devolva (texto, time, timestamp) para um time limpo — e
+    # devolve None quando não há hora (o campo abre vazio = sem hora).
+    texto_h = formata_hora(valor)
+    if not texto_h:
+        return None
+    return converter_hora(texto_h)
+
 def calcular_horas_turnos(df_turnos):
     # Soma as horas dos turnos que têm hora inicial E final lançadas (item N9).
     # Turno que cruza a meia-noite conta as horas do dia seguinte. Turno sem
@@ -667,19 +854,132 @@ def calcular_horas_turnos(df_turnos):
         total_seg += (fim_seg - ini_seg)
     return total_seg / 3600.0
 
+def calcular_base_lucro_por_hora(df_turnos, lucro_por_dia):
+    # Base COERENTE do lucro por hora (auditoria 3, item A3-05): antes, o
+    # lucro INTEIRO do dia/período era dividido pelas horas só dos turnos
+    # que tinham hora — com dois turnos e hora em um só, o lucro por hora
+    # saía o dobro do real, sem nenhum aviso. Agora a conta é por DIA
+    # (o lucro é lançado por dia, não por turno): um dia só entra na
+    # conta se TODOS os turnos fechados dele tiverem hora de início e de
+    # término — aí entram o lucro inteiro do dia e as horas do dia.
+    # Dia com algum turno fechado sem hora fica FORA por inteiro (lucro
+    # e horas), e os turnos dele são contados para o aviso de conta
+    # parcial. Turno ainda aberto (sem km final) não entra nem derruba
+    # o dia: ele ainda não tem hora final por definição.
+    # Devolve (horas_da_base, lucro_da_base, turnos_fora_da_conta).
+    # lucro_por_dia: dicionário {data (date): lucro do dia}.
+    if df_turnos is None or df_turnos.empty:
+        return 0.0, 0.0, 0
+    if "hora_inicial" not in df_turnos.columns or "hora_final" not in df_turnos.columns:
+        return 0.0, 0.0, 0
+
+    def _turno_tem_hora(t):
+        try:
+            return (
+                t["hora_inicial"] is not None
+                and t["hora_final"] is not None
+                and not pd.isnull(t["hora_inicial"])
+                and not pd.isnull(t["hora_final"])
+            )
+        except Exception:
+            return False
+
+    horas_base = 0.0
+    lucro_base = 0.0
+    turnos_fora = 0
+    for dia_turno, grupo_dia in df_turnos.groupby(df_turnos["data"].dt.date):
+        fechados = grupo_dia[grupo_dia["km_final"].notnull()]
+        if fechados.empty:
+            continue
+        if any(not _turno_tem_hora(t) for _, t in fechados.iterrows()):
+            turnos_fora += len(fechados)
+            continue
+        horas_base += calcular_horas_turnos(grupo_dia)
+        lucro_base += float(lucro_por_dia.get(dia_turno, 0.0))
+    return horas_base, lucro_base, turnos_fora
+
+def contar_turnos_horas_suspeitas(df_turnos):
+    # Auditoria 3, item A3-07: turno com hora inicial e final cuja
+    # duração calculada passa de 18 horas — quase sempre é erro de
+    # digitação na hora final (a virada de meia-noite soma 24 h e um
+    # engano de um dígito vira "23 horas trabalhadas"). A virada de
+    # meia-noite continua valendo e as horas continuam entrando na
+    # conta: o que muda é que as telas mostram um AVISO apontando o
+    # turno suspeito, em vez de o erro passar em silêncio.
+    if df_turnos is None or df_turnos.empty:
+        return 0
+    if "hora_inicial" not in df_turnos.columns or "hora_final" not in df_turnos.columns:
+        return 0
+    suspeitos = 0
+    for _, t in df_turnos.iterrows():
+        h_ini = t["hora_inicial"]
+        h_fim = t["hora_final"]
+        if h_ini is None or h_fim is None:
+            continue
+        try:
+            if pd.isnull(h_ini) or pd.isnull(h_fim):
+                continue
+            ini_seg = h_ini.hour * 3600 + h_ini.minute * 60 + getattr(h_ini, "second", 0)
+            fim_seg = h_fim.hour * 3600 + h_fim.minute * 60 + getattr(h_fim, "second", 0)
+        except Exception:
+            continue
+        if fim_seg < ini_seg:
+            fim_seg += 24 * 3600
+        if (fim_seg - ini_seg) > 18 * 3600:
+            suspeitos += 1
+    return suspeitos
+
 def converter_km_inteiro(texto):
     if not texto:
         return None
-    texto_limpo = str(texto).strip().replace(".", "").replace(",", "").replace("km", "").replace("KM", "").strip()
+    texto_limpo = str(texto).strip().replace("km", "").replace("KM", "").strip()
+    # A vírgula é o separador decimal brasileiro (auditoria 3, item A3-01):
+    # "85420,5" vale 85420 km — a parte decimal é descartada, porque o
+    # odômetro é guardado como número inteiro. Antes a vírgula era apagada
+    # junto com os pontos, e o mesmo texto virava 854205 km (dez vezes
+    # mais), sem nenhum aviso.
+    if "," in texto_limpo:
+        texto_limpo = texto_limpo.split(",", 1)[0]
+    # Os pontos são separadores de milhar ("85.420" = 85420) e são removidos.
+    texto_limpo = texto_limpo.replace(".", "").strip()
     try:
         val = int(texto_limpo)
         return val if val >= 0 else None
     except ValueError:
         return None
 
+# Revisão de isolamento (V4): versão do cache de dados de cada usuário.
+# Antes, TODA gravação chamava o .clear() das funções de leitura — e o
+# .clear() apaga o cache de TODOS os usuários, não só o de quem gravou:
+# num sistema com muita gente, o cache de todo mundo viveria caindo
+# (nenhum dado atravessava; era só desempenho). Agora cada usuário tem
+# um número de versão guardado no servidor: quando ELE grava, só a
+# versão dele sobe, as leituras dele são refeitas com a versão nova na
+# chave do cache, e o cache dos outros continua valendo até o prazo.
+@st.cache_resource
+def _versoes_cache_dados():
+    return {}
+
+def _versao_cache_usuario(user_id):
+    return _versoes_cache_dados().get(user_id, 0)
+
+def _invalidar_cache_usuario(user_id):
+    versoes = _versoes_cache_dados()
+    versoes[user_id] = versoes.get(user_id, 0) + 1
+    # Auditoria 3, item A3-16: os limites dos períodos "Tudo" e
+    # "Personalizado" (obter_intervalo_dados) têm cache próprio e NÃO
+    # seguiam a versão — lançar num mês mais antigo (ou apagar o
+    # lançamento mais antigo) não aparecia nos Indicadores por até 10
+    # minutos. A consulta é leve (só duas datas), então a limpeza dela
+    # é geral mesmo, junto com a invalidação de quem gravou.
+    try:
+        obter_intervalo_dados.clear()
+    except Exception:
+        pass
+
 # Funções de Banco de Dados
 @st.cache_data(ttl=600)
-def carregar_dados(user_id, data_ini=None, data_fim=None):
+def _carregar_dados_cache(user_id, data_ini=None, data_fim=None, versao_cache=0):
     # Sem período: histórico completo (usado só pela busca da aba Histórico).
     # Com período: o banco devolve só os dias pedidos (telas do dia e Indicadores).
     if data_ini is not None and data_fim is not None:
@@ -707,8 +1007,14 @@ def carregar_dados(user_id, data_ini=None, data_fim=None):
         df["valor"] = df["valor"].astype(float)
     return df
 
+def carregar_dados(user_id, data_ini=None, data_fim=None):
+    # Porta de entrada das telas: repassa a versão atual do cache DESTE
+    # usuário para a função cacheada (V4). Assinatura igual à de antes —
+    # nenhum ponto do arquivo que chama carregar_dados mudou.
+    return _carregar_dados_cache(user_id, data_ini, data_fim, _versao_cache_usuario(user_id))
+
 @st.cache_data(ttl=600)
-def carregar_turnos_km(user_id, data_ini=None, data_fim=None):
+def _carregar_turnos_km_cache(user_id, data_ini=None, data_fim=None, versao_cache=0):
     # Mesmo esquema de carregar_dados: com período, busca só os dias pedidos.
     if data_ini is not None and data_fim is not None:
         consulta_sql = text("SELECT * FROM turnos_km WHERE usuario_id = :uid AND data >= :dini AND data <= :dfim ORDER BY data DESC, id ASC")
@@ -736,6 +1042,11 @@ def carregar_turnos_km(user_id, data_ini=None, data_fim=None):
         df_km = pd.DataFrame(columns=["id", "data", "km_inicial", "km_final", "km_rodado", "usuario_id", "hora_inicial", "hora_final"])
         df_km["data"] = pd.to_datetime(df_km["data"])
     return df_km
+
+def carregar_turnos_km(user_id, data_ini=None, data_fim=None):
+    # Idem carregar_dados (V4): mesma assinatura de antes, repassando a
+    # versão do cache deste usuário para a função cacheada.
+    return _carregar_turnos_km_cache(user_id, data_ini, data_fim, _versao_cache_usuario(user_id))
 
 @st.cache_data(ttl=600)
 def obter_intervalo_dados(user_id):
@@ -765,11 +1076,21 @@ def _garantir_colunas_hora_turnos():
     except Exception:
         pass
 
-def categorias_livres_usuario(user_id, tipo):
+@st.cache_data(ttl=600)
+def _categorias_livres_usuario_cache(user_id, tipo, versao_cache=0):
     # Categorias livres que o próprio usuário já criou (auditoria 2, item N7):
     # tudo que ele lançou naquele tipo e não é categoria fixa nem o "Outro"
     # genérico. Serve de sugestão para reaproveitar a grafia em vez de redigitar.
+    # Auditoria 3, item A3-15: a consulta ganhou o mesmo cache por versão
+    # das outras leituras (V4) — antes, cada abertura de modal pagava uma
+    # consulta nova ao banco.
+    # Auditoria 3, item A3-20: a renomeação da leitura (carregar_dados)
+    # é aplicada aqui também — lançamentos antigos guardados como "Uber"
+    # e "99" viram "Uber sem pedágios" e "99 com pedágios" ANTES do
+    # filtro das fixas. Sem isso, a grafia antiga voltava como sugestão
+    # de categoria livre e quem tocava nela regravava a grafia aposentada.
     fixas = OPCOES_RECEITA_FIXAS if tipo == "Receita" else OPCOES_DESPESA_FIXAS
+    renomear_cat = {"Uber": "Uber sem pedágios", "99": "99 com pedágios"}
     try:
         with engine.connect() as conn:
             rows = conn.execute(text("""
@@ -777,9 +1098,20 @@ def categorias_livres_usuario(user_id, tipo):
                 WHERE usuario_id = :uid AND tipo = :tipo
                 ORDER BY categoria;
             """), {"uid": user_id, "tipo": tipo}).fetchall()
-        return [r[0] for r in rows if r[0] and r[0] not in fixas and r[0] != "Outro"]
+        livres = []
+        for r in rows:
+            nome_cat = renomear_cat.get(r[0], r[0]) if r[0] else r[0]
+            if nome_cat and nome_cat not in fixas and nome_cat != "Outro" and nome_cat not in livres:
+                livres.append(nome_cat)
+        return livres
     except Exception:
         return []
+
+def categorias_livres_usuario(user_id, tipo):
+    # Porta de entrada (A3-15): mesma assinatura de antes, repassando a
+    # versão do cache deste usuário para a função cacheada — gravar um
+    # lançamento novo atualiza as sugestões na hora, como as outras telas.
+    return _categorias_livres_usuario_cache(user_id, tipo, _versao_cache_usuario(user_id))
 
 def aviso_lancamento_estranho(data_reg, tipo, categoria, valor, user_id):
     # Proteção ao lançar (auditoria 2, item N6): devolve um texto de aviso se
@@ -787,23 +1119,29 @@ def aviso_lancamento_estranho(data_reg, tipo, categoria, valor, user_id):
     # valor — provável toque repetido) ou (b) o valor for 5x ou mais a média
     # daquela categoria no histórico do usuário (provável zero a mais).
     # É só um aviso: quem lança pode confirmar e gravar mesmo assim.
+    # Auditoria 3, item A3-15: a conferência NÃO carrega mais o histórico
+    # inteiro a cada gravação — o duplicado se confere com a carga só do
+    # dia, e a média da categoria vem de uma consulta agregada no banco
+    # (contagem e média), sem trazer lançamento nenhum.
     try:
-        df_hist = carregar_dados(user_id)
-        if df_hist.empty:
-            return None
-        mesmo_dia = df_hist[
-            (df_hist["data"].dt.date == data_reg)
-            & (df_hist["tipo"] == tipo)
-            & (df_hist["categoria"] == categoria)
-        ]
-        if not mesmo_dia.empty and (mesmo_dia["valor"] == valor).any():
-            return (
-                f"Já existe um lançamento igual hoje: **{categoria}** de **{formata_real(valor)}**. "
-                "Se foi toque repetido ou dúvida se já salvou, cancele. Se é outro lançamento mesmo, confirme."
-            )
-        hist_cat = df_hist[(df_hist["tipo"] == tipo) & (df_hist["categoria"] == categoria)]["valor"]
-        if len(hist_cat) >= 3:
-            media_cat = float(hist_cat.mean())
+        df_dia = carregar_dados(user_id, data_reg, data_reg)
+        if not df_dia.empty:
+            mesmo_dia = df_dia[
+                (df_dia["tipo"] == tipo)
+                & (df_dia["categoria"] == categoria)
+            ]
+            if not mesmo_dia.empty and (mesmo_dia["valor"] == valor).any():
+                return (
+                    f"Já existe um lançamento igual hoje: **{categoria}** de **{formata_real(valor)}**. "
+                    "Se foi toque repetido ou dúvida se já salvou, cancele. Se é outro lançamento mesmo, confirme."
+                )
+        with engine.connect() as conn:
+            res_cat = conn.execute(text("""
+                SELECT COUNT(*), AVG(valor) FROM lancamentos
+                WHERE usuario_id = :uid AND tipo = :tipo AND categoria = :cat;
+            """), {"uid": user_id, "tipo": tipo, "cat": categoria}).fetchone()
+        if res_cat and res_cat[0] and int(res_cat[0]) >= 3 and res_cat[1]:
+            media_cat = float(res_cat[1])
             if media_cat > 0 and valor >= 5 * media_cat:
                 return (
                     f"O valor **{formata_real(valor)}** é bem maior que o comum de **{categoria}** "
@@ -853,51 +1191,99 @@ def salvar_meta_lucro_mensal(user_id, valor_meta):
     except Exception:
         return False
 
+def _garantir_coluna_litros_lancamentos():
+    # PASSO DE BANCO (auditoria 3, item A3-N3): a coluna de litros do
+    # abastecimento é criada na tabela lancamentos com "IF NOT EXISTS"
+    # no primeiro uso, igual às colunas de hora dos turnos. Se o banco
+    # não aceitar, quem chamou grava sem os litros, como era antes.
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE lancamentos ADD COLUMN IF NOT EXISTS litros NUMERIC"))
+    except Exception:
+        pass
+
+def _limpar_pdf_indicadores_sessao():
+    # Auditoria 3, item A3-18: qualquer gravação de lançamento apaga o
+    # PDF guardado dos Indicadores — a "assinatura" antiga (período +
+    # quantidade + soma) não mudava quando dois valores eram trocados
+    # entre si, e dava para baixar PDF velho como se fosse atual.
+    try:
+        st.session_state.pop("pdf_ind_bytes", None)
+        st.session_state.pop("pdf_ind_sig", None)
+    except Exception:
+        pass
+
 def abrir_novo_turno(data_reg, km_ini, user_id, hora_ini=None):
-    if hora_ini is not None:
-        try:
-            _garantir_colunas_hora_turnos()
-            with engine.begin() as conn:
-                conn.execute(text('''
-                    INSERT INTO turnos_km (data, km_inicial, usuario_id, hora_inicial)
-                    VALUES (:data, :km_inicial, :uid, :h_ini);
-                '''), {"data": data_reg, "km_inicial": km_ini, "uid": user_id, "h_ini": hora_ini})
-            carregar_turnos_km.clear()
-            return
-        except Exception:
-            pass
-    with engine.begin() as conn:
-        conn.execute(text('''
-            INSERT INTO turnos_km (data, km_inicial, usuario_id)
-            VALUES (:data, :km_inicial, :uid);
-        '''), {"data": data_reg, "km_inicial": km_ini, "uid": user_id})
-    carregar_turnos_km.clear()
+    # Auditoria 3, item A3-12: devolve True/False — na falha, o erro
+    # técnico vai para o log e a tela mostra a mensagem simples (antes,
+    # a exceção do banco aparecia crua na tela). Quem chama só comemora
+    # quando volta True.
+    try:
+        if hora_ini is not None:
+            try:
+                _garantir_colunas_hora_turnos()
+                with engine.begin() as conn:
+                    conn.execute(text('''
+                        INSERT INTO turnos_km (data, km_inicial, usuario_id, hora_inicial)
+                        VALUES (:data, :km_inicial, :uid, :h_ini);
+                    '''), {"data": data_reg, "km_inicial": km_ini, "uid": user_id, "h_ini": hora_ini})
+                _invalidar_cache_usuario(user_id)
+                return True
+            except Exception:
+                pass
+        with engine.begin() as conn:
+            conn.execute(text('''
+                INSERT INTO turnos_km (data, km_inicial, usuario_id)
+                VALUES (:data, :km_inicial, :uid);
+            '''), {"data": data_reg, "km_inicial": km_ini, "uid": user_id})
+        _invalidar_cache_usuario(user_id)
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao abrir turno.")
+        st.error("⚠️ Não foi possível salvar agora. Confira se o turno entrou antes de tentar de novo.")
+        return False
 
 def fechar_turno(turno_id, km_fim, km_rodado, user_id, hora_fim=None):
-    if hora_fim is not None:
-        try:
-            _garantir_colunas_hora_turnos()
-            with engine.begin() as conn:
-                conn.execute(text('''
-                    UPDATE turnos_km
-                    SET km_final = :km_fim, km_rodado = :km_rodado, hora_final = :h_fim
-                    WHERE id = :id AND usuario_id = :uid;
-                '''), {"km_fim": km_fim, "km_rodado": km_rodado, "h_fim": hora_fim, "id": turno_id, "uid": user_id})
-            carregar_turnos_km.clear()
-            return
-        except Exception:
-            pass
-    with engine.begin() as conn:
-        conn.execute(text('''
-            UPDATE turnos_km
-            SET km_final = :km_fim, km_rodado = :km_rodado
-            WHERE id = :id AND usuario_id = :uid;
-        '''), {"km_fim": km_fim, "km_rodado": km_rodado, "id": turno_id, "uid": user_id})
-    carregar_turnos_km.clear()
+    # Auditoria 3, item A3-12: devolve True/False, com a mensagem simples
+    # na tela e o erro técnico no log em caso de falha (ver abrir_novo_turno).
+    try:
+        if hora_fim is not None:
+            try:
+                _garantir_colunas_hora_turnos()
+                with engine.begin() as conn:
+                    conn.execute(text('''
+                        UPDATE turnos_km
+                        SET km_final = :km_fim, km_rodado = :km_rodado, hora_final = :h_fim
+                        WHERE id = :id AND usuario_id = :uid;
+                    '''), {"km_fim": km_fim, "km_rodado": km_rodado, "h_fim": hora_fim, "id": turno_id, "uid": user_id})
+                _invalidar_cache_usuario(user_id)
+                return True
+            except Exception:
+                pass
+        with engine.begin() as conn:
+            conn.execute(text('''
+                UPDATE turnos_km
+                SET km_final = :km_fim, km_rodado = :km_rodado
+                WHERE id = :id AND usuario_id = :uid;
+            '''), {"km_fim": km_fim, "km_rodado": km_rodado, "id": turno_id, "uid": user_id})
+        _invalidar_cache_usuario(user_id)
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao fechar turno.")
+        st.error("⚠️ Não foi possível salvar agora. Confira se o turno fechou antes de tentar de novo.")
+        return False
 
 def editar_turno_banco(turno_id, km_ini, km_fim, user_id, hora_ini=None, hora_fim=None):
     km_rod = (km_fim - km_ini) if (km_fim is not None and km_fim >= km_ini) else None
-    if hora_ini is not None or hora_fim is not None:
+    # Auditoria 3, item A3-06: as horas são gravadas SEMPRE que a edição
+    # salva — inclusive vazias (NULL), quando a pessoa apaga as horas do
+    # turno no modal. Antes, salvar sem hora caía no caminho que não
+    # tocava nas colunas, e uma hora lançada errada não tinha como ser
+    # removida pela tela. Se a gravação com as colunas de hora falhar
+    # (banco antigo), cai para a gravação sem hora, como era antes.
+    # Auditoria 3, item A3-12: devolve True/False, com mensagem simples
+    # na tela e erro técnico no log em caso de falha.
+    try:
         try:
             _garantir_colunas_hora_turnos()
             with engine.begin() as conn:
@@ -907,64 +1293,193 @@ def editar_turno_banco(turno_id, km_ini, km_fim, user_id, hora_ini=None, hora_fi
                         hora_inicial = :h_ini, hora_final = :h_fim
                     WHERE id = :id AND usuario_id = :uid;
                 '''), {"km_ini": km_ini, "km_fim": km_fim, "km_rod": km_rod, "h_ini": hora_ini, "h_fim": hora_fim, "id": turno_id, "uid": user_id})
-            carregar_turnos_km.clear()
-            return
+            _invalidar_cache_usuario(user_id)
+            return True
         except Exception:
             pass
-    with engine.begin() as conn:
-        conn.execute(text('''
-            UPDATE turnos_km
-            SET km_inicial = :km_ini, km_final = :km_fim, km_rodado = :km_rod
-            WHERE id = :id AND usuario_id = :uid;
-        '''), {"km_ini": km_ini, "km_fim": km_fim, "km_rod": km_rod, "id": turno_id, "uid": user_id})
-    carregar_turnos_km.clear()
+        with engine.begin() as conn:
+            conn.execute(text('''
+                UPDATE turnos_km
+                SET km_inicial = :km_ini, km_final = :km_fim, km_rodado = :km_rod
+                WHERE id = :id AND usuario_id = :uid;
+            '''), {"km_ini": km_ini, "km_fim": km_fim, "km_rod": km_rod, "id": turno_id, "uid": user_id})
+        _invalidar_cache_usuario(user_id)
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao editar turno.")
+        st.error("⚠️ Não foi possível salvar agora. Confira se o turno mudou antes de tentar de novo.")
+        return False
 
 def deletar_turno_banco(turno_id, user_id):
     with engine.begin() as conn:
         conn.execute(text('DELETE FROM turnos_km WHERE id = :id AND usuario_id = :uid'), {"id": turno_id, "uid": user_id})
-    carregar_turnos_km.clear()
+    _invalidar_cache_usuario(user_id)
 
-def inserir_registro_avulso(data_reg, tipo, categoria, descricao, valor, user_id):
-    with engine.begin() as conn:
-        conn.execute(text('''
-            INSERT INTO lancamentos (data, tipo, categoria, descricao, valor, usuario_id)
-            VALUES (:data, :tipo, :categoria, :descricao, :valor, :uid)
-        '''), {"data": data_reg, "tipo": tipo, "categoria": categoria, "descricao": descricao, "valor": valor, "uid": user_id})
-    carregar_dados.clear()
+def inserir_registro_avulso(data_reg, tipo, categoria, descricao, valor, user_id, litros=None):
+    # Auditoria 3, item A3-12: devolve True/False — na falha, mensagem
+    # simples na tela e erro técnico no log (antes a exceção aparecia
+    # crua). Quem chama só mostra "gravado com sucesso" quando volta True.
+    # Auditoria 3, item A3-N3: litros (opcional, despesa de Combustível)
+    # grava na coluna nova; se a coluna não existir ou a gravação com
+    # ela falhar, grava sem os litros, como era antes.
+    # Auditoria 3, item A3-18: gravar apaga o PDF guardado dos Indicadores.
+    try:
+        gravou = False
+        if litros is not None:
+            try:
+                _garantir_coluna_litros_lancamentos()
+                with engine.begin() as conn:
+                    conn.execute(text('''
+                        INSERT INTO lancamentos (data, tipo, categoria, descricao, valor, usuario_id, litros)
+                        VALUES (:data, :tipo, :categoria, :descricao, :valor, :uid, :litros)
+                    '''), {"data": data_reg, "tipo": tipo, "categoria": categoria, "descricao": descricao, "valor": valor, "uid": user_id, "litros": litros})
+                gravou = True
+            except Exception:
+                gravou = False
+        if not gravou:
+            with engine.begin() as conn:
+                conn.execute(text('''
+                    INSERT INTO lancamentos (data, tipo, categoria, descricao, valor, usuario_id)
+                    VALUES (:data, :tipo, :categoria, :descricao, :valor, :uid)
+                '''), {"data": data_reg, "tipo": tipo, "categoria": categoria, "descricao": descricao, "valor": valor, "uid": user_id})
+        _invalidar_cache_usuario(user_id)
+        _limpar_pdf_indicadores_sessao()
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao gravar lançamento avulso.")
+        st.error("⚠️ Não foi possível salvar agora. Confira se o lançamento entrou antes de tentar de novo.")
+        return False
 
-def salvar_fechamento_em_lote(data_reg, lista_lancamentos, user_id):
-    with engine.begin() as conn:
-        for item in lista_lancamentos:
+def _inserir_item_lote(conn, data_reg, item, user_id):
+    # Um lançamento do lote (fechamento/conclusão), com os litros do
+    # item A3-N3 quando o item os traz; sem a coluna, grava sem eles.
+    if item.get("litros") is not None:
+        try:
             conn.execute(text('''
-                INSERT INTO lancamentos (data, tipo, categoria, descricao, valor, usuario_id)
-                VALUES (:data, :tipo, :categoria, :descricao, :valor, :uid)
+                INSERT INTO lancamentos (data, tipo, categoria, descricao, valor, usuario_id, litros)
+                VALUES (:data, :tipo, :categoria, :descricao, :valor, :uid, :litros)
             '''), {
                 "data": data_reg,
                 "tipo": item["tipo"],
                 "categoria": item["categoria"],
                 "descricao": item["descricao"],
                 "valor": item["valor"],
-                "uid": user_id
+                "uid": user_id,
+                "litros": item["litros"]
             })
-    carregar_dados.clear()
+            return
+        except Exception:
+            pass
+    conn.execute(text('''
+        INSERT INTO lancamentos (data, tipo, categoria, descricao, valor, usuario_id)
+        VALUES (:data, :tipo, :categoria, :descricao, :valor, :uid)
+    '''), {
+        "data": data_reg,
+        "tipo": item["tipo"],
+        "categoria": item["categoria"],
+        "descricao": item["descricao"],
+        "valor": item["valor"],
+        "uid": user_id
+    })
 
-def atualizar_registro(id_reg, data_reg, tipo, categoria, descricao, valor, user_id):
-    with engine.begin() as conn:
-        conn.execute(text('''
-            UPDATE lancamentos
-            SET data = :data, tipo = :tipo, categoria = :categoria, descricao = :descricao, valor = :valor
-            WHERE id = :id AND usuario_id = :uid
-        '''), {"data": data_reg, "tipo": tipo, "categoria": categoria, "descricao": descricao, "valor": valor, "id": id_reg, "uid": user_id})
-    carregar_dados.clear()
+def salvar_fechamento_em_lote(data_reg, lista_lancamentos, user_id):
+    # Auditoria 3, item A3-12: devolve True/False, com mensagem simples
+    # na tela e erro técnico no log em caso de falha. O lote inteiro
+    # grava numa transação só, como já era.
+    # Auditoria 3, item A3-18: gravar apaga o PDF guardado dos Indicadores.
+    try:
+        if any(item.get("litros") is not None for item in lista_lancamentos):
+            _garantir_coluna_litros_lancamentos()
+        with engine.begin() as conn:
+            for item in lista_lancamentos:
+                _inserir_item_lote(conn, data_reg, item, user_id)
+        _invalidar_cache_usuario(user_id)
+        _limpar_pdf_indicadores_sessao()
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao gravar fechamento em lote.")
+        st.error("⚠️ Não foi possível salvar agora. Confira se os lançamentos entraram antes de tentar de novo.")
+        return False
+
+def concluir_dia_em_lote(data_reg, lista_lancamentos, user_id):
+    # Auditoria 3, item A3-12: concluir o dia grava os lançamentos do
+    # fechamento E a marca de dia concluído numa transação SÓ — antes
+    # eram duas gravações separadas, e uma falha no meio deixava os
+    # lançamentos dentro com o dia aberto (e a pessoa lançava tudo de
+    # novo ao tentar outra vez). Agora grava tudo ou não grava nada.
+    # O rastro da conclusão (item C2) segue gravado depois, em melhor
+    # esforço, como em marcar_dia_fechado_banco.
+    try:
+        if any(item.get("litros") is not None for item in lista_lancamentos):
+            _garantir_coluna_litros_lancamentos()
+        with engine.begin() as conn:
+            for item in lista_lancamentos:
+                _inserir_item_lote(conn, data_reg, item, user_id)
+            conn.execute(text("""
+                INSERT INTO dias_fechados (data, usuario_id, fechado)
+                VALUES (:data, :uid, TRUE)
+                ON CONFLICT (usuario_id, data)
+                DO UPDATE SET fechado = TRUE;
+            """), {"data": data_reg, "uid": user_id})
+        _invalidar_cache_usuario(user_id)
+        _limpar_pdf_indicadores_sessao()
+        _registrar_conclusao_dia(data_reg, user_id)
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao concluir o dia.")
+        st.error("⚠️ Não foi possível concluir o dia agora. Confira se os lançamentos entraram antes de tentar de novo.")
+        return False
+
+def atualizar_registro(id_reg, data_reg, tipo, categoria, descricao, valor, user_id, litros=None):
+    # Auditoria 3, item A3-12: devolve True/False, com mensagem simples
+    # na tela e erro técnico no log em caso de falha.
+    # Auditoria 3, item A3-N3: os litros são gravados junto (None apaga
+    # os litros — é o que os modais de edição passam quando a categoria
+    # não é Combustível ou o campo ficou vazio). Sem a coluna no banco,
+    # cai para a gravação sem ela, como era antes.
+    # Auditoria 3, item A3-18: gravar apaga o PDF guardado dos Indicadores.
+    try:
+        try:
+            _garantir_coluna_litros_lancamentos()
+            with engine.begin() as conn:
+                conn.execute(text('''
+                    UPDATE lancamentos
+                    SET data = :data, tipo = :tipo, categoria = :categoria, descricao = :descricao, valor = :valor, litros = :litros
+                    WHERE id = :id AND usuario_id = :uid
+                '''), {"data": data_reg, "tipo": tipo, "categoria": categoria, "descricao": descricao, "valor": valor, "litros": litros, "id": id_reg, "uid": user_id})
+        except Exception:
+            with engine.begin() as conn:
+                conn.execute(text('''
+                    UPDATE lancamentos
+                    SET data = :data, tipo = :tipo, categoria = :categoria, descricao = :descricao, valor = :valor
+                    WHERE id = :id AND usuario_id = :uid
+                '''), {"data": data_reg, "tipo": tipo, "categoria": categoria, "descricao": descricao, "valor": valor, "id": id_reg, "uid": user_id})
+        _invalidar_cache_usuario(user_id)
+        _limpar_pdf_indicadores_sessao()
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao atualizar lançamento.")
+        st.error("⚠️ Não foi possível salvar agora. Confira se o lançamento mudou antes de tentar de novo.")
+        return False
 
 def deletar_registro(id_reg, user_id):
-    with engine.begin() as conn:
-        conn.execute(text('DELETE FROM lancamentos WHERE id = :id AND usuario_id = :uid'), {"id": id_reg, "uid": user_id})
-    carregar_dados.clear()
+    # Auditoria 3, item A3-12: devolve True/False, com mensagem simples
+    # na tela e erro técnico no log em caso de falha.
+    # Auditoria 3, item A3-18: apagar também limpa o PDF guardado.
+    try:
+        with engine.begin() as conn:
+            conn.execute(text('DELETE FROM lancamentos WHERE id = :id AND usuario_id = :uid'), {"id": id_reg, "uid": user_id})
+        _invalidar_cache_usuario(user_id)
+        _limpar_pdf_indicadores_sessao()
+        return True
+    except Exception:
+        logger.exception("Falha de banco ao excluir lançamento.")
+        st.error("⚠️ Não foi possível excluir agora. Confira se o lançamento ainda está lá antes de tentar de novo.")
+        return False
 
 # Persistência de Dia Fechado
 @st.cache_data(ttl=300)
-def verificar_dia_fechado_banco(data_reg, user_id):
+def _verificar_dia_fechado_banco_cache(data_reg, user_id, versao_cache=0):
     try:
         with engine.connect() as conn:
             query = text("""
@@ -984,6 +1499,29 @@ def verificar_dia_fechado_banco(data_reg, user_id):
         logger.exception("Falha ao conferir dia fechado (%s); tratando como fechado.", data_reg)
         return True
 
+def verificar_dia_fechado_banco(data_reg, user_id):
+    # Porta de entrada (V4): mesma assinatura de antes, repassando a
+    # versão do cache deste usuário para a função cacheada.
+    return _verificar_dia_fechado_banco_cache(data_reg, user_id, _versao_cache_usuario(user_id))
+
+def buscar_dias_fechados_periodo(data_ini, data_fim, user_id):
+    # Auditoria 3, item A3-14: UMA consulta devolve o conjunto de datas
+    # concluídas do período inteiro — o aviso de pendências e a aba
+    # Histórico conferiam dia por dia, lançamento por lançamento, com
+    # dezenas de consultas na primeira abertura. Devolve None se a
+    # consulta falhar: quem chamou cai para a conferência dia a dia de
+    # sempre (verificar_dia_fechado_banco), sem mudar o resultado.
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT data FROM dias_fechados
+                WHERE usuario_id = :uid AND fechado = TRUE
+                  AND data >= :dini AND data <= :dfim;
+            """), {"uid": user_id, "dini": data_ini, "dfim": data_fim}).fetchall()
+        return {r[0].date() if hasattr(r[0], "date") else r[0] for r in rows}
+    except Exception:
+        return None
+
 def marcar_dia_fechado_banco(data_reg, user_id):
     with engine.begin() as conn:
         conn.execute(text("""
@@ -992,9 +1530,10 @@ def marcar_dia_fechado_banco(data_reg, user_id):
             ON CONFLICT (usuario_id, data) 
             DO UPDATE SET fechado = TRUE;
         """), {"data": data_reg, "uid": user_id})
-    verificar_dia_fechado_banco.clear()
+    # V4: uma invalidação só, e só deste usuário (a versão dele sobe e
+    # as duas leituras — dia fechado e rastro — são refeitas para ele).
+    _invalidar_cache_usuario(user_id)
     _registrar_conclusao_dia(data_reg, user_id)
-    obter_rastro_dia_fechado.clear()
 
 def reabrir_dia_fechado_banco(data_reg, user_id):
     with engine.begin() as conn:
@@ -1003,9 +1542,9 @@ def reabrir_dia_fechado_banco(data_reg, user_id):
             SET fechado = FALSE 
             WHERE data = :data AND usuario_id = :uid;
         """), {"data": data_reg, "uid": user_id})
-    verificar_dia_fechado_banco.clear()
+    # V4: idem marcar_dia_fechado_banco — invalidação só deste usuário.
+    _invalidar_cache_usuario(user_id)
     _registrar_reabertura_dia(data_reg, user_id)
-    obter_rastro_dia_fechado.clear()
 
 # Rastro de conclusão/reabertura do dia (auditoria 2, item C2):
 # guarda QUANDO o dia foi concluído, quando foi reaberto e quantas vezes.
@@ -1047,7 +1586,7 @@ def _registrar_reabertura_dia(data_reg, user_id):
         pass
 
 @st.cache_data(ttl=300)
-def obter_rastro_dia_fechado(data_reg, user_id):
+def _obter_rastro_dia_fechado_cache(data_reg, user_id, versao_cache=0):
     try:
         with engine.connect() as conn:
             res = conn.execute(text("""
@@ -1065,6 +1604,11 @@ def obter_rastro_dia_fechado(data_reg, user_id):
             }
     except Exception:
         return None
+
+def obter_rastro_dia_fechado(data_reg, user_id):
+    # Porta de entrada (V4): mesma assinatura de antes, repassando a
+    # versão do cache deste usuário para a função cacheada.
+    return _obter_rastro_dia_fechado_cache(data_reg, user_id, _versao_cache_usuario(user_id))
 
 # Canvas com Numeração de Páginas para PDF
 class NumeracaoCanvas(canvas.Canvas):
@@ -1122,9 +1666,11 @@ def gerar_relatorio_pdf(df_periodo, df_km_periodo, d_ini, d_end, nome_motorista)
     style_cell = ParagraphStyle("Cell", parent=styles["Normal"], fontSize=8, leading=11, textColor=colors.HexColor("#2D3748"))
     style_cell_bold = ParagraphStyle("CellB", parent=style_cell, fontName="Helvetica-Bold")
 
-    tot_rec = df_periodo[df_periodo["tipo"] == "Receita"]["valor"].sum() if not df_periodo.empty else 0.0
-    tot_desp = df_periodo[df_periodo["tipo"] == "Despesa"]["valor"].sum() if not df_periodo.empty else 0.0
-    lucro = tot_rec - tot_desp
+    # Totais em Decimal (limpeza interna): mesma soma, sem o erro de
+    # centavos do float — os números exibidos não mudam.
+    tot_rec = somar_dinheiro(df_periodo[df_periodo["tipo"] == "Receita"]["valor"]) if not df_periodo.empty else 0.0
+    tot_desp = somar_dinheiro(df_periodo[df_periodo["tipo"] == "Despesa"]["valor"]) if not df_periodo.empty else 0.0
+    lucro = diferenca_dinheiro(tot_rec, tot_desp)
     margem = (lucro / tot_rec * 100) if tot_rec > 0 else 0.0
 
     tot_km = int(round(df_km_periodo["km_rodado"].dropna().sum())) if not df_km_periodo.empty else 0
@@ -1141,10 +1687,13 @@ def gerar_relatorio_pdf(df_periodo, df_km_periodo, d_ini, d_end, nome_motorista)
 
     story = []
 
-    # Cabeçalho
+    # Cabeçalho — auditoria 3, item A3-17: o título do PDF vai SEM o
+    # emoji 🚗: a fonte padrão do ReportLab (Helvetica) não tem o
+    # desenho e o relatório saía com um quadradinho falho justamente
+    # na primeira linha do documento que o motorista guarda e mostra.
     header_data = [
         [
-            Paragraph("🚗 Saber Uber99", style_titulo),
+            Paragraph("Saber Uber99", style_titulo),
             Paragraph(f"<b>Período:</b> {d_ini.strftime('%d/%m/%Y')} até {d_end.strftime('%d/%m/%Y')}<br/><b>Motorista:</b> {xml_escape(str(nome_motorista))}<br/><b>Emissão:</b> {datetime.now(FUSO_SP).strftime('%d/%m/%Y %H:%M')}", style_sub)
         ]
     ]
@@ -1195,6 +1744,25 @@ def gerar_relatorio_pdf(df_periodo, df_km_periodo, d_ini, d_end, nome_motorista)
     ]))
     story.append(t_cards_km)
     story.append(Spacer(1, 0.4 * cm))
+
+    # Horas trabalhadas e lucro por hora (auditoria 3, item A3-N1): os
+    # mesmos números das telas, na base coerente do item A3-05 — lucro e
+    # horas dos mesmos dias, com a nota de conta parcial quando algum
+    # turno fechado ficou sem hora.
+    _lucro_por_dia_pdf = {}
+    if not df_periodo.empty:
+        for _dia_pdf, _grp_pdf in df_periodo.groupby(df_periodo["data"].dt.date):
+            _lucro_por_dia_pdf[_dia_pdf] = diferenca_dinheiro(
+                somar_dinheiro(_grp_pdf[_grp_pdf["tipo"] == "Receita"]["valor"]),
+                somar_dinheiro(_grp_pdf[_grp_pdf["tipo"] == "Despesa"]["valor"]),
+            )
+    horas_pdf, lucro_base_pdf, fora_pdf = calcular_base_lucro_por_hora(df_km_periodo, _lucro_por_dia_pdf)
+    if horas_pdf > 0:
+        story.append(Paragraph(f"<b>Horas trabalhadas:</b> {f'{horas_pdf:.1f}'.replace('.', ',')} h · <b>Lucro por hora:</b> {formata_real(lucro_base_pdf / horas_pdf)}", style_cell))
+        story.append(Spacer(1, 0.2 * cm))
+    if fora_pdf > 0:
+        story.append(Paragraph(f"Obs.: {fora_pdf} turno(s) ficaram fora da conta de lucro por hora (e o lucro dos dias deles também não entrou), porque algum turno fechado do dia estava sem hora de início ou de término.", style_cell))
+        story.append(Spacer(1, 0.2 * cm))
 
     # Resumo por categoria (auditoria 2, item N3): as mesmas somas que o
     # Dossiê para IA já fazia — de onde veio e para onde foi o dinheiro.
@@ -1290,12 +1858,14 @@ def gerar_dossie_ia(df_periodo, df_km_periodo, d_ini, d_end):
     df_local = df_periodo.copy()
     if not df_local.empty:
         df_local["dia_semana"] = df_local["data"].dt.dayofweek.map(DIAS_SEMANA_PT)
-        tot_rec = df_local[df_local["tipo"] == "Receita"]["valor"].sum()
-        tot_desp = df_local[df_local["tipo"] == "Despesa"]["valor"].sum()
+        # Totais em Decimal (limpeza interna): mesma soma, sem o erro
+        # de centavos do float — os números exibidos não mudam.
+        tot_rec = somar_dinheiro(df_local[df_local["tipo"] == "Receita"]["valor"])
+        tot_desp = somar_dinheiro(df_local[df_local["tipo"] == "Despesa"]["valor"])
     else:
         tot_rec, tot_desp = 0.0, 0.0
 
-    lucro = tot_rec - tot_desp
+    lucro = diferenca_dinheiro(tot_rec, tot_desp)
     margem = (lucro / tot_rec * 100) if tot_rec > 0 else 0.0
 
     tot_km = int(round(df_km_periodo["km_rodado"].dropna().sum())) if not df_km_periodo.empty else 0
@@ -1344,6 +1914,24 @@ def gerar_dossie_ia(df_periodo, df_km_periodo, d_ini, d_end):
         "---",
         "## 2. ORIGEM DAS RECEITAS"
     ]
+
+    # Horas trabalhadas e lucro por hora (auditoria 3, item A3-N1): a IA
+    # passa a enxergar também o custo em TEMPO, na base coerente do item
+    # A3-05 (lucro e horas dos mesmos dias). Sem turno com hora no
+    # período, as linhas não entram — como nas telas.
+    _lucro_por_dia_dossie = {}
+    if not df_local.empty:
+        for _dia_dossie, _grp_dossie in df_local.groupby(df_local["data"].dt.date):
+            _lucro_por_dia_dossie[_dia_dossie] = diferenca_dinheiro(
+                somar_dinheiro(_grp_dossie[_grp_dossie["tipo"] == "Receita"]["valor"]),
+                somar_dinheiro(_grp_dossie[_grp_dossie["tipo"] == "Despesa"]["valor"]),
+            )
+    horas_dossie, lucro_base_dossie, fora_dossie = calcular_base_lucro_por_hora(df_km_periodo, _lucro_por_dia_dossie)
+    if horas_dossie > 0:
+        prompt_linhas.append(f"- **Horas Trabalhadas:** {f'{horas_dossie:.1f}'.replace('.', ',')} h")
+        prompt_linhas.append(f"- **Lucro por Hora:** {formata_real(lucro_base_dossie / horas_dossie)} / hora")
+    if fora_dossie > 0:
+        prompt_linhas.append(f"- **Atenção:** {fora_dossie} turno(s) ficaram fora da conta de horas/lucro por hora (e o lucro dos dias deles também não entrou), porque algum turno fechado do dia estava sem hora lançada.")
 
     for cat, val in rec_por_cat.items():
         pct = (val / tot_rec * 100) if tot_rec > 0 else 0
@@ -1418,10 +2006,12 @@ def modal_confirmar_lancamento_estranho(mensagem, dados):
     col1, col2 = st.columns(2)
     with col1:
         if st.button("✔️ É isso mesmo, gravar", type="primary", use_container_width=True):
-            inserir_registro_avulso(dados["data"], dados["tipo"], dados["categoria"], dados["descricao"], dados["valor"], USUARIO_ID)
-            st.session_state["msg_sucesso"] = f"{dados['tipo']} de {formata_real(dados['valor'])} gravada com sucesso!"
-            st.session_state["form_seq"] += 1
-            st.rerun()
+            # A3-12: só comemora se a gravação voltou True — na falha, a
+            # função já mostrou a mensagem simples e o modal fica aberto.
+            if inserir_registro_avulso(dados["data"], dados["tipo"], dados["categoria"], dados["descricao"], dados["valor"], USUARIO_ID, dados.get("litros")):
+                st.session_state["msg_sucesso"] = f"{dados['tipo']} de {formata_real(dados['valor'])} gravada com sucesso!"
+                st.session_state["form_seq"] += 1
+                st.rerun()
     with col2:
         if st.button("✖️ Cancelar", use_container_width=True):
             st.rerun()
@@ -1432,12 +2022,23 @@ def modal_editar_turno(turno_id, km_ini_atual, km_fim_atual, hora_ini_atual=None
     st.write(f"Editar Odômetros do **Turno #{turno_id}**:")
     txt_ini = st.text_input("KM Inicial:", value=str(int(km_ini_atual)) if km_ini_atual else "")
     txt_fim = st.text_input("KM Final (opcional):", value=str(int(km_fim_atual)) if km_fim_atual else "")
-    # Horas do turno (item N9): opcionais — servem ao ganho por hora.
+    # Horas do turno (item N9 + auditoria 3, item A3-06): campo de
+    # SELEÇÃO de horário (st.time_input), sem texto livre — acabou o
+    # "18h45" digitado que a conversão antiga transformava em "sem
+    # hora" em silêncio. Campo vazio = turno sem hora, como antes.
+    # Escolha registrada: time_input em vez de dois campos numéricos
+    # (hora e minuto separados) por ser UM campo só, com o relógio do
+    # próprio aparelho, e por aceitar o vazio (None) nativamente.
     col_h1, col_h2 = st.columns(2)
     with col_h1:
-        txt_h_ini = st.text_input("Hora de início (opcional):", value=formata_hora(hora_ini_atual), placeholder="Ex: 07:30")
+        sel_h_ini = st.time_input("Hora de início (opcional):", value=hora_para_campo(hora_ini_atual))
     with col_h2:
-        txt_h_fim = st.text_input("Hora de término (opcional):", value=formata_hora(hora_fim_atual), placeholder="Ex: 18:45")
+        sel_h_fim = st.time_input("Hora de término (opcional):", value=hora_para_campo(hora_fim_atual))
+    # A3-06: apagar a hora lançada errada — marcando aqui, as duas
+    # horas são gravadas vazias (NULL) ao salvar, e o turno volta a
+    # ficar sem hora. A gravação nova de editar_turno_banco grava as
+    # colunas sempre, inclusive vazias.
+    apagar_horas_turno = st.checkbox("Apagar as horas deste turno (deixar o turno sem hora)", value=False)
     col1, col2 = st.columns(2)
     with col1:
         if st.button("💾 Salvar Turno", type="primary", use_container_width=True):
@@ -1453,10 +2054,21 @@ def modal_editar_turno(turno_id, km_ini_atual, km_fim_atual, hora_ini_atual=None
                 # segundo clique para confirmar.
                 st.session_state["conf_reabrir_turno"] = True
                 st.warning("⚠️ Você apagou o KM Final: salvar assim **reabre o turno** e o km dele sai dos totais até fechar de novo. Clique em **Salvar Turno** outra vez para confirmar.")
+            elif p_fim is not None and (p_fim - p_ini) > 2000 and not st.session_state.pop(f"conf_salto_km_editar_{turno_id}_{p_ini}_{p_fim}", False):
+                # Salto absurdo num turno só (auditoria 3, item A3-01): a
+                # mesma conferência do fechamento de turno — mais de 2.000 km
+                # rodados num único turno pede um segundo clique para salvar.
+                st.session_state[f"conf_salto_km_editar_{turno_id}_{p_ini}_{p_fim}"] = True
+                st.warning(f"⚠️ Esta edição dá **{(p_fim - p_ini):,} km rodados** num turno só — é muita coisa. Confira os odômetros digitados. Se estiver certo mesmo, clique em **Salvar Turno** outra vez para confirmar.".replace(",", "."))
             else:
-                editar_turno_banco(turno_id, p_ini, p_fim, USUARIO_ID, converter_hora(txt_h_ini), converter_hora(txt_h_fim))
-                st.session_state["msg_sucesso"] = "Turno atualizado com sucesso!"
-                st.rerun()
+                # A3-06: os valores vêm do campo de seleção (objeto time
+                # ou None); com "apagar as horas" marcado, salvam vazios.
+                h_ini_salvar = None if apagar_horas_turno else sel_h_ini
+                h_fim_salvar = None if apagar_horas_turno else sel_h_fim
+                # A3-12: só comemora se a gravação voltou True.
+                if editar_turno_banco(turno_id, p_ini, p_fim, USUARIO_ID, h_ini_salvar, h_fim_salvar):
+                    st.session_state["msg_sucesso"] = "Turno atualizado com sucesso!"
+                    st.rerun()
     with col2:
         if st.button("✖️ Cancelar", use_container_width=True):
             st.rerun()
@@ -1478,7 +2090,10 @@ def modal_editar_lancamento_dia(data_ref, lancamentos_dia_df):
             "tipo": r["tipo"],
             "categoria": r["categoria"],
             "valor": float(r["valor"]),
-            "descricao": r["descricao"] if r["descricao"] else ""
+            "descricao": r["descricao"] if r["descricao"] else "",
+            # Litros do abastecimento (item A3-N3): a coluna pode não
+            # existir em banco antigo — nesse caso, sem litros.
+            "litros": float(r["litros"]) if "litros" in r and pd.notnull(r["litros"]) else None
         }
         lista_rotulos.append(rotulo)
 
@@ -1491,6 +2106,11 @@ def modal_editar_lancamento_dia(data_ref, lancamentos_dia_df):
     with st.form(f"form_ed_dinamico_{item_id}"):
         novo_val_str = st.text_input("Valor (R$):", value=f"{item_ativo['valor']:.2f}".replace(".", ","), key=f"val_ed_{item_id}")
         nova_desc = st.text_input("Observação:", value=item_ativo["descricao"], key=f"desc_ed_{item_id}")
+        # Litros do abastecimento (item A3-N3): o campo só aparece para
+        # a categoria Combustível; vazio ao salvar apaga os litros.
+        litros_txt_ed = ""
+        if item_ativo["categoria"] == "Combustível":
+            litros_txt_ed = st.text_input("Litros abastecidos (opcional):", value=f"{item_ativo['litros']:.2f}".replace(".", ",") if item_ativo["litros"] else "", key=f"litros_ed_{item_id}", placeholder="Ex: 38,5")
         col_b1, col_b2 = st.columns(2)
         with col_b1:
             btn_salvar = st.form_submit_button("💾 Salvar", type="primary", use_container_width=True)
@@ -1501,10 +2121,20 @@ def modal_editar_lancamento_dia(data_ref, lancamentos_dia_df):
             v_num = converter_valor(novo_val_str)
             if v_num <= 0:
                 st.error("Informe um valor maior que zero.")
+            elif item_ativo["valor"] > 0 and v_num >= 5 * item_ativo["valor"] and not st.session_state.pop(f"conf_valor_ed_dia_{item_id}_{v_num}", False):
+                # Auditoria 3, item A3-21: editar para 5x ou mais o valor
+                # atual pede a confirmação de segundo clique, igual à
+                # proteção do lançamento novo (item N6) — o erro de
+                # digitação mais comum de quem edita é o zero a mais.
+                st.session_state[f"conf_valor_ed_dia_{item_id}_{v_num}"] = True
+                st.warning(f"⚠️ O novo valor ({formata_real(v_num)}) é bem maior que o valor atual deste lançamento ({formata_real(item_ativo['valor'])}). Se foi um zero a mais, corrija o campo. Se estiver certo mesmo, clique em **Salvar** outra vez para confirmar.")
             else:
-                atualizar_registro(item_id, data_ref, item_ativo["tipo"], item_ativo["categoria"], nova_desc.strip(), v_num, USUARIO_ID)
-                st.session_state["msg_sucesso"] = f"Lançamento #{item_id} atualizado!"
-                st.rerun()
+                v_litros_ed = converter_valor(litros_txt_ed) if litros_txt_ed.strip() else 0.0
+                litros_ed_final = v_litros_ed if (item_ativo["categoria"] == "Combustível" and v_litros_ed > 0) else None
+                # A3-12: só comemora se a gravação voltou True.
+                if atualizar_registro(item_id, data_ref, item_ativo["tipo"], item_ativo["categoria"], nova_desc.strip(), v_num, USUARIO_ID, litros_ed_final):
+                    st.session_state["msg_sucesso"] = f"Lançamento #{item_id} atualizado!"
+                    st.rerun()
 
         if btn_excluir:
             st.session_state["confirmar_excluir_id"] = item_id
@@ -1551,6 +2181,13 @@ def modal_tela_lancamentos(data_ref, df_lanc_hoje):
         with col_o:
             obs_txt = st.text_input("Observação (Opcional):", placeholder="Ex: Posto Shell, Lavagem...", key=f"modal_obs_{seq}")
 
+        # Litros do abastecimento (auditoria 3, item A3-N3): campo
+        # opcional que só aparece para a categoria Combustível — é ele
+        # que alimenta o km por litro dos Indicadores.
+        litros_txt_modal = ""
+        if not eh_rec and cat_final == "Combustível":
+            litros_txt_modal = st.text_input("Litros abastecidos (opcional):", placeholder="Ex: 38,5", key=f"modal_litros_{seq}")
+
         if st.button("💾 Gravar Lançamento", type="primary", use_container_width=True, key=f"modal_btn_salvar_{seq}"):
             v_calc = converter_valor(val_txt)
             if v_calc <= 0:
@@ -1559,19 +2196,22 @@ def modal_tela_lancamentos(data_ref, df_lanc_hoje):
                 st.error("Informe o nome da categoria 'Outro'.")
             else:
                 tipo_bd = "Receita" if eh_rec else "Despesa"
+                v_litros_modal = converter_valor(litros_txt_modal) if litros_txt_modal.strip() else 0.0
+                litros_modal = v_litros_modal if v_litros_modal > 0 else None
                 # Proteção contra duplicado/valor estranho (item N6): se
                 # parecer repetido ou fora do padrão, pede confirmação antes.
                 aviso_est_modal = aviso_lancamento_estranho(data_ref, tipo_bd, cat_final, v_calc, USUARIO_ID)
                 if aviso_est_modal:
                     st.session_state["confirmar_lancamento_estranho"] = {
                         "mensagem": aviso_est_modal,
-                        "dados": {"data": data_ref, "tipo": tipo_bd, "categoria": cat_final, "descricao": obs_txt.strip(), "valor": v_calc},
+                        "dados": {"data": data_ref, "tipo": tipo_bd, "categoria": cat_final, "descricao": obs_txt.strip(), "valor": v_calc, "litros": litros_modal},
                     }
-                else:
-                    inserir_registro_avulso(data_ref, tipo_bd, cat_final, obs_txt.strip(), v_calc, USUARIO_ID)
+                    st.rerun()
+                elif inserir_registro_avulso(data_ref, tipo_bd, cat_final, obs_txt.strip(), v_calc, USUARIO_ID, litros_modal):
+                    # A3-12: só comemora se a gravação voltou True.
                     st.session_state["msg_sucesso"] = f"{tipo_bd} de {formata_real(v_calc)} gravada com sucesso!"
                     st.session_state["form_seq"] += 1
-                st.rerun()
+                    st.rerun()
 
     with subtab_revisao:
         if df_lanc_hoje.empty:
@@ -1600,10 +2240,15 @@ def modal_tela_lancamentos(data_ref, df_lanc_hoje):
 
 # Modal Padrão de Edição
 @st.dialog("✏️ Editar Lançamento")
-def modal_editar_registro(item_id, item_data, item_tipo, item_cat, item_desc, item_val):
+def modal_editar_registro(item_id, item_data, item_tipo, item_cat, item_desc, item_val, item_litros=None):
     badge = "🟢" if item_tipo == "Receita" else "🔴"
     st.markdown(f"**Tipo:** {badge} **{item_tipo}**")
     with st.form(f"form_ed_{item_id}"):
+        # Corrigir a DATA do lançamento (auditoria 3, item A3-N2): antes
+        # só dava para apagar e lançar de novo. A gravação já aceitava a
+        # data nova — faltava o campo. A trava do dia concluído é
+        # conferida nos DOIS dias (origem e destino) ao salvar, logo abaixo.
+        nova_data = st.date_input("Data do lançamento:", value=item_data)
         novo_val_str = st.text_input("Valor (R$):", value=f"{float(item_val):.2f}".replace(".", ","))
         opcoes_lista = OPCOES_RECEITA_FORM if item_tipo == "Receita" else OPCOES_DESPESA_FORM
         idx = opcoes_lista.index(item_cat) if item_cat in opcoes_lista else opcoes_lista.index("Outro")
@@ -1617,16 +2262,36 @@ def modal_editar_registro(item_id, item_data, item_tipo, item_cat, item_desc, it
                 sug_ed = st.selectbox("Ou reaproveite uma categoria que você já usou:", ["(usar o nome digitado)"] + livres_ed)
                 if sug_ed != "(usar o nome digitado)":
                     cat_final = sug_ed
+        # Litros do abastecimento (item A3-N3): o campo aparece quando a
+        # categoria do lançamento é Combustível; vazio apaga os litros.
+        litros_txt_reg = ""
+        if cat_sel == "Combustível":
+            litros_txt_reg = st.text_input("Litros abastecidos (opcional):", value=f"{float(item_litros):.2f}".replace(".", ",") if item_litros else "", placeholder="Ex: 38,5")
         nova_desc = st.text_input("Observação:", value=item_desc if item_desc else "").strip()
 
         if st.form_submit_button("💾 Salvar Alterações", type="primary", use_container_width=True):
             v_num = converter_valor(novo_val_str)
             if v_num <= 0:
                 st.error("Informe um valor maior que zero.")
+            elif nova_data != item_data and verificar_dia_fechado_banco(item_data, USUARIO_ID):
+                # A3-N2: a trava do dia concluído vale para o dia de ORIGEM.
+                st.error("O dia de origem deste lançamento está concluído. Reabra o dia em **Concluir o dia** (botão **Corrigir o dia**) antes de mover o lançamento.")
+            elif nova_data != item_data and verificar_dia_fechado_banco(nova_data, USUARIO_ID):
+                # A3-N2: e vale também para o dia de DESTINO.
+                st.error("O dia de destino está concluído. Reabra esse dia em **Concluir o dia** (botão **Corrigir o dia**) antes de mover o lançamento para ele.")
+            elif float(item_val) > 0 and v_num >= 5 * float(item_val) and not st.session_state.pop(f"conf_valor_ed_reg_{item_id}_{v_num}", False):
+                # Auditoria 3, item A3-21: editar para 5x ou mais o valor
+                # atual pede a confirmação de segundo clique, igual à
+                # proteção do lançamento novo (item N6).
+                st.session_state[f"conf_valor_ed_reg_{item_id}_{v_num}"] = True
+                st.warning(f"⚠️ O novo valor ({formata_real(v_num)}) é bem maior que o valor atual deste lançamento ({formata_real(float(item_val))}). Se foi um zero a mais, corrija o campo. Se estiver certo mesmo, clique em **Salvar Alterações** outra vez para confirmar.")
             else:
-                atualizar_registro(item_id, item_data, item_tipo, cat_final, nova_desc, v_num, USUARIO_ID)
-                st.session_state["msg_sucesso"] = f"Lançamento #{item_id} atualizado!"
-                st.rerun()
+                v_litros_reg = converter_valor(litros_txt_reg) if litros_txt_reg.strip() else 0.0
+                litros_reg_final = v_litros_reg if (cat_final == "Combustível" and v_litros_reg > 0) else None
+                # A3-12: só comemora se a gravação voltou True.
+                if atualizar_registro(item_id, nova_data, item_tipo, cat_final, nova_desc, v_num, USUARIO_ID, litros_reg_final):
+                    st.session_state["msg_sucesso"] = f"Lançamento #{item_id} atualizado!"
+                    st.rerun()
 
 @st.dialog("🗑️ Confirmar Exclusão")
 def modal_excluir_registro(item_id, item_cat, item_val_formatado):
@@ -1636,9 +2301,10 @@ def modal_excluir_registro(item_id, item_cat, item_val_formatado):
     col1, col2 = st.columns(2)
     with col1:
         if st.button("✔️ Sim, excluir", type="primary", use_container_width=True):
-            deletar_registro(item_id, USUARIO_ID)
-            st.session_state["msg_sucesso"] = "Lançamento excluído com sucesso!"
-            st.rerun()
+            # A3-12: só comemora se a exclusão voltou True.
+            if deletar_registro(item_id, USUARIO_ID):
+                st.session_state["msg_sucesso"] = "Lançamento excluído com sucesso!"
+                st.rerun()
     with col2:
         if st.button("✖️️ Cancelar", use_container_width=True):
             st.rerun()
@@ -1715,8 +2381,15 @@ def buscar_pendencias_usuario():
                 }
         df_lanc_ant = carregar_dados(USUARIO_ID, data_limite, hoje - timedelta(days=1))
         if not df_lanc_ant.empty:
+            # A3-14: os dias concluídos do período vêm numa consulta só;
+            # se ela falhar (None), volta a conferência dia a dia.
+            fechados_periodo = buscar_dias_fechados_periodo(data_limite, hoje - timedelta(days=1), USUARIO_ID)
             for d_mov in sorted(df_lanc_ant["data"].dt.date.unique()):
-                if not verificar_dia_fechado_banco(d_mov, USUARIO_ID):
+                if fechados_periodo is not None:
+                    dia_esta_fechado = d_mov in fechados_periodo
+                else:
+                    dia_esta_fechado = verificar_dia_fechado_banco(d_mov, USUARIO_ID)
+                if not dia_esta_fechado:
                     pendencias["dias_sem_concluir"].append(d_mov)
     except Exception:
         return {"turno_aberto": None, "dias_sem_concluir": []}
@@ -1743,9 +2416,10 @@ def modal_confirmar_fechar_turno_anterior(dados):
         col1, col2 = st.columns(2)
         with col1:
             if st.button("🟢 Apenas iniciar novo turno", type="primary", use_container_width=True):
-                abrir_novo_turno(data_novo, km_novo, USUARIO_ID)
-                st.session_state["msg_sucesso"] = f"Turno iniciado em {km_novo:,} km!".replace(",", ".")
-                st.rerun()
+                # A3-12: só comemora se a gravação voltou True.
+                if abrir_novo_turno(data_novo, km_novo, USUARIO_ID):
+                    st.session_state["msg_sucesso"] = f"Turno iniciado em {km_novo:,} km!".replace(",", ".")
+                    st.rerun()
         with col2:
             if st.button("✖️ Cancelar", use_container_width=True):
                 st.rerun()
@@ -1761,20 +2435,21 @@ def modal_confirmar_fechar_turno_anterior(dados):
             type="primary",
             use_container_width=True
         ):
-            fechar_turno(t_ant_id, km_novo, km_rodado_ant, USUARIO_ID)
-            abrir_novo_turno(data_novo, km_novo, USUARIO_ID)
-            st.session_state["msg_sucesso"] = (
-                f"Turno de {data_ant.strftime('%d/%m/%Y')} fechado (+{km_rodado_ant:,} km) "
-                f"e novo turno iniciado em {km_novo:,} km!".replace(",", ".")
-            )
-            st.rerun()
+            # A3-12: as duas gravações precisam voltar True para comemorar.
+            if fechar_turno(t_ant_id, km_novo, km_rodado_ant, USUARIO_ID) and abrir_novo_turno(data_novo, km_novo, USUARIO_ID):
+                st.session_state["msg_sucesso"] = (
+                    f"Turno de {data_ant.strftime('%d/%m/%Y')} fechado (+{km_rodado_ant:,} km) "
+                    f"e novo turno iniciado em {km_novo:,} km!".replace(",", ".")
+                )
+                st.rerun()
 
         col1, col2 = st.columns(2)
         with col1:
             if st.button("🟢 Não, apenas iniciar novo turno", use_container_width=True):
-                abrir_novo_turno(data_novo, km_novo, USUARIO_ID)
-                st.session_state["msg_sucesso"] = f"Turno iniciado em {km_novo:,} km!".replace(",", ".")
-                st.rerun()
+                # A3-12: só comemora se a gravação voltou True.
+                if abrir_novo_turno(data_novo, km_novo, USUARIO_ID):
+                    st.session_state["msg_sucesso"] = f"Turno iniciado em {km_novo:,} km!".replace(",", ".")
+                    st.rerun()
         with col2:
             if st.button("✖️ Cancelar", use_container_width=True):
                 st.rerun()
@@ -1855,12 +2530,21 @@ def obter_contexto_dia(data_atual, data_str_chave):
     receitas_hoje = lancamentos_hoje[lancamentos_hoje["tipo"] == "Receita"] if not lancamentos_hoje.empty else pd.DataFrame()
     despesas_hoje = lancamentos_hoje[lancamentos_hoje["tipo"] == "Despesa"] if not lancamentos_hoje.empty else pd.DataFrame()
 
-    tot_rec_dia = float(receitas_hoje["valor"].sum()) if not receitas_hoje.empty else 0.0
-    tot_desp_dia = float(despesas_hoje["valor"].sum()) if not despesas_hoje.empty else 0.0
-    lucro_dia = tot_rec_dia - tot_desp_dia
+    # Totais em Decimal (limpeza interna): mesma soma, sem o erro de
+    # centavos do float — os números exibidos não mudam.
+    tot_rec_dia = somar_dinheiro(receitas_hoje["valor"]) if not receitas_hoje.empty else 0.0
+    tot_desp_dia = somar_dinheiro(despesas_hoje["valor"]) if not despesas_hoje.empty else 0.0
+    lucro_dia = diferenca_dinheiro(tot_rec_dia, tot_desp_dia)
     # Horas trabalhadas do dia (item N9): só conta turno com hora inicial E
     # final lançadas; sem hora em nenhum turno, fica 0 e nada é exibido.
     horas_trabalhadas_dia = calcular_horas_turnos(turnos_do_dia)
+    # Base coerente do lucro por hora (auditoria 3, item A3-05): o dia só
+    # entra na conta se TODOS os turnos fechados dele tiverem hora — aí
+    # entram o lucro inteiro do dia e as horas do dia. Com algum turno
+    # fechado sem hora, o dia fica fora e o resumo mostra o aviso.
+    horas_base_dia, lucro_base_dia, turnos_fora_dia = calcular_base_lucro_por_hora(
+        turnos_do_dia, {data_atual: lucro_dia}
+    )
     qtd_turnos = len(turnos_do_dia)
     qtd_turnos_fechados = int((~turnos_do_dia["km_final"].isnull()).sum()) if not turnos_do_dia.empty else 0
 
@@ -1882,6 +2566,9 @@ def obter_contexto_dia(data_atual, data_str_chave):
         "tot_desp_dia": tot_desp_dia,
         "lucro_dia": lucro_dia,
         "horas_trabalhadas_dia": horas_trabalhadas_dia,
+        "horas_base_lucro_hora": horas_base_dia,
+        "lucro_base_lucro_hora": lucro_base_dia,
+        "turnos_fora_lucro_hora": turnos_fora_dia,
         "qtd_turnos": qtd_turnos,
         "qtd_turnos_fechados": qtd_turnos_fechados,
         "dia_fechado_banco": dia_fechado_banco,
@@ -1899,12 +2586,22 @@ def renderizar_resumo_dia(ctx):
         r3.metric("💰 Lucro", formata_real(ctx["lucro_dia"]))
         r4.metric("🚗 KM", formata_km(ctx["total_km_dia"]))
 
-        # Ganho por hora do dia (item N9): só aparece quando há turno com
-        # hora inicial e final lançadas — campo vazio, métrica não existe.
-        horas_dia = ctx.get("horas_trabalhadas_dia", 0.0)
-        if horas_dia > 0:
-            txt_horas_dia = f"{horas_dia:.1f}".replace(".", ",")
-            st.caption(f"🕒 **Horas trabalhadas:** {txt_horas_dia} h · **Lucro por hora:** {formata_real(ctx['lucro_dia'] / horas_dia)}")
+        # Ganho por hora do dia (item N9 + auditoria 3, item A3-05): a
+        # conta usa a base coerente — lucro e horas dos mesmos turnos.
+        # Se algum turno fechado do dia está sem hora, o dia inteiro
+        # fica fora da conta e o aviso abaixo explica (antes, o lucro
+        # dos dois turnos era dividido pelas horas de um só).
+        horas_base_dia = ctx.get("horas_base_lucro_hora", 0.0)
+        if horas_base_dia > 0:
+            txt_horas_base = f"{horas_base_dia:.1f}".replace(".", ",")
+            st.caption(f"🕒 **Horas trabalhadas:** {txt_horas_base} h · **Lucro por hora:** {formata_real(ctx.get('lucro_base_lucro_hora', ctx['lucro_dia']) / horas_base_dia)}")
+        if ctx.get("turnos_fora_lucro_hora", 0) > 0:
+            st.warning(f"⚠️ **Lucro por hora não calculado neste dia:** {ctx['turnos_fora_lucro_hora']} turno(s) fechado(s) sem hora de início ou de término. Sem as horas de todos os turnos, a conta sairia errada — lance as horas na tela **Turnos de trabalho**.")
+        # Auditoria 3, item A3-07: turno com mais de 18 horas calculadas
+        # é quase sempre erro de digitação na hora final — as horas
+        # continuam na conta, mas o aviso aponta o turno suspeito.
+        if contar_turnos_horas_suspeitas(ctx["turnos_do_dia"]) > 0:
+            st.warning("⚠️ Tem turno neste dia com **mais de 18 horas calculadas** — confira as horas dele na tela **Turnos de trabalho**; um erro de digitação na hora final costuma ser a causa.")
 
         if ctx["tem_turno_aberto"]:
             t_ativo_resumo = ctx["turno_aberto"].iloc[0]
@@ -1958,6 +2655,28 @@ if tela_atual == "inicio":
         st.markdown("---")
         renderizar_resumo_dia(ctx)
 
+        # Meta do mês na tela inicial (auditoria 3, item A3-N4): a mesma
+        # conta dos Indicadores, numa linha só, logo abaixo do resumo do
+        # dia — "estou no caminho da meta?" respondido na primeira tela,
+        # sem precisar abrir os Indicadores. Sem meta cadastrada, a
+        # linha não aparece. (Aqui não há filtro de categorias: é o mês
+        # inteiro, igual aos Indicadores sem filtro.)
+        meta_ini = obter_meta_lucro_mensal(USUARIO_ID)
+        if meta_ini > 0:
+            hoje_ini = obter_data_hoje()
+            prim_dia_mes_ini = date(hoje_ini.year, hoje_ini.month, 1)
+            prox_mes_ini = date(hoje_ini.year + 1, 1, 1) if hoje_ini.month == 12 else date(hoje_ini.year, hoje_ini.month + 1, 1)
+            df_mes_ini = carregar_dados(USUARIO_ID, prim_dia_mes_ini, prox_mes_ini - timedelta(days=1))
+            lucro_mes_ini = 0.0
+            if not df_mes_ini.empty:
+                lucro_mes_ini = diferenca_dinheiro(
+                    somar_dinheiro(df_mes_ini[df_mes_ini["tipo"] == "Receita"]["valor"]),
+                    somar_dinheiro(df_mes_ini[df_mes_ini["tipo"] == "Despesa"]["valor"]),
+                )
+            pct_ini = (lucro_mes_ini / meta_ini * 100) if meta_ini > 0 else 0.0
+            st.markdown(f"🎯 **Meta do mês:** {formata_real(lucro_mes_ini)} de {formata_real(meta_ini)} ({pct_ini:.0f}%)")
+            st.progress(min(max(lucro_mes_ini / meta_ini, 0.0), 1.0))
+
         st.markdown("---")
         st.markdown("#### 📌 Menu Principal")
         st.caption("Selecione uma das opções abaixo para abrir a tela correspondente:")
@@ -1981,6 +2700,9 @@ if tela_atual == "inicio":
         if st.button("📊 Indicadores de Performance Operacional", key="menu_btn_indicadores", use_container_width=True):
             ir_para_tela("indicadores")
 
+        if st.button("📅 Painel de dias (abertos e fechados)", key="menu_btn_painel", use_container_width=True):
+            ir_para_tela("painel")
+
     with tab_gerenciar:
         # A busca desta aba cobre todo o histórico, por isso ela carrega tudo —
         # mas só aqui, e não mais a cada abertura de qualquer tela.
@@ -1999,6 +2721,11 @@ if tela_atual == "inicio":
             # lista cortava em 40 e o restante do histórico ficava inalcançável.
             hist_mostrar = st.session_state.get("hist_mostrar", 40)
             st.caption(f"Exibindo {min(len(df_lista), hist_mostrar)} de {len(df_lista)} lançamentos")
+            # A3-14: os dias concluídos vêm numa consulta só para a
+            # lista inteira; se ela falhar (None), cada linha volta a
+            # conferir o seu dia como antes.
+            _datas_hist = df_completo["data"].dt.date
+            fechados_hist = buscar_dias_fechados_periodo(_datas_hist.min(), _datas_hist.max(), USUARIO_ID)
             for _, row in df_lista.head(hist_mostrar).iterrows():
                 item_id = int(row["id"])
                 item_data = row["data"].date()
@@ -2008,7 +2735,7 @@ if tela_atual == "inicio":
                 # Trava do dia concluído também vale aqui (auditoria 2, item C1):
                 # lançamento de dia já fechado não edita nem exclui pelo Histórico —
                 # é preciso reabrir o dia antes, pelo botão "Corrigir o dia".
-                item_dia_fechado = verificar_dia_fechado_banco(item_data, USUARIO_ID)
+                item_dia_fechado = (item_data in fechados_hist) if fechados_hist is not None else verificar_dia_fechado_banco(item_data, USUARIO_ID)
                 col_info, col_b1, col_b2 = st.columns([5, 1.2, 1.2])
                 with col_info:
                     st.markdown(f"{tipo_icon} **{item_data.strftime('%d/%m/%Y')}** | **{row['categoria']}** | **{val_formatado}**{obs} `(ID: {item_id})`")
@@ -2016,7 +2743,7 @@ if tela_atual == "inicio":
                     if item_dia_fechado:
                         st.caption("🔒 Dia concluído")
                     elif st.button("✏", key=f"btn_edit_{item_id}", use_container_width=True):
-                        modal_editar_registro(item_id, item_data, row["tipo"], row["categoria"], row["descricao"], row["valor"])
+                        modal_editar_registro(item_id, item_data, row["tipo"], row["categoria"], row["descricao"], row["valor"], float(row["litros"]) if "litros" in row and pd.notnull(row["litros"]) else None)
                 with col_b2:
                     if not item_dia_fechado:
                         if st.button("🗑️", key=f"btn_del_{item_id}", use_container_width=True):
@@ -2075,6 +2802,115 @@ if tela_atual == "inicio":
                 mime="application/json",
                 use_container_width=True,
             )
+
+# --------------------------------------------------------------
+# TELA: PAINEL DE DIAS (pedido do Diego, 24/12/2026 — item 78)
+# --------------------------------------------------------------
+# Uma linha por dia com movimento: aberto ou fechado, faturamento,
+# despesas, lucro e KM. Clicar num dia leva para ele já selecionado:
+# "Abrir o dia" cai na Operação do Dia (editar turnos, ganhos, custos
+# e despesas pelas telas de sempre) e "Fechar o dia" cai direto na
+# tela Concluir o dia daquele dia. Dia sem lançamento, sem turno e
+# sem fechamento não aparece — não há nada para ver nem fechar nele.
+elif tela_atual == "painel":
+    renderizar_topo_tela("📅 Painel de dias")
+    st.caption("Cada dia com movimento aparece numa linha: se está **aberto** ou **fechado**, o faturamento, as despesas, o lucro e os quilômetros. Toque num dia para abrir, corrigir ou fechar.")
+
+    periodo_painel = st.radio(
+        "Período:",
+        ["Últimos 30 dias", "Últimos 60 dias", "Últimos 90 dias"],
+        horizontal=True,
+        key="painel_periodo",
+    )
+    qtd_dias_painel = {"Últimos 30 dias": 30, "Últimos 60 dias": 60, "Últimos 90 dias": 90}[periodo_painel]
+    hoje_painel = obter_data_hoje()
+    ini_painel = hoje_painel - timedelta(days=qtd_dias_painel - 1)
+
+    df_painel = carregar_dados(USUARIO_ID, ini_painel, hoje_painel)
+    df_turnos_painel = carregar_turnos_km(USUARIO_ID, ini_painel, hoje_painel)
+    # Os dias fechados do período vêm numa consulta só (A3-14); se ela
+    # falhar (None), cada linha confere o seu dia como sempre foi.
+    fechados_painel = buscar_dias_fechados_periodo(ini_painel, hoje_painel, USUARIO_ID)
+
+    dias_painel = set()
+    if not df_painel.empty:
+        dias_painel |= set(df_painel["data"].dt.date.unique())
+    if not df_turnos_painel.empty:
+        dias_painel |= set(df_turnos_painel["data"].dt.date.unique())
+    if fechados_painel:
+        dias_painel |= set(fechados_painel)
+
+    if not dias_painel:
+        st.info("Nenhum dia com movimento neste período.")
+    else:
+        # Totais de cada dia, somados em Decimal como no resto do
+        # sistema (item 75): os números do painel são os mesmos das
+        # telas do dia.
+        resumo_painel = {}
+        for d_painel in dias_painel:
+            df_d = df_painel[df_painel["data"].dt.date == d_painel] if not df_painel.empty else pd.DataFrame()
+            rec_d = somar_dinheiro(df_d[df_d["tipo"] == "Receita"]["valor"]) if not df_d.empty else 0.0
+            desp_d = somar_dinheiro(df_d[df_d["tipo"] == "Despesa"]["valor"]) if not df_d.empty else 0.0
+            km_d = 0
+            qtd_turnos_d = 0
+            if not df_turnos_painel.empty:
+                turnos_d = df_turnos_painel[df_turnos_painel["data"].dt.date == d_painel]
+                qtd_turnos_d = len(turnos_d)
+                if not turnos_d.empty:
+                    km_d = int(round(turnos_d["km_rodado"].dropna().sum()))
+            if fechados_painel is not None:
+                fechado_d = d_painel in fechados_painel
+            else:
+                fechado_d = verificar_dia_fechado_banco(d_painel, USUARIO_ID)
+            resumo_painel[d_painel] = {
+                "receitas": rec_d,
+                "despesas": desp_d,
+                "lucro": diferenca_dinheiro(rec_d, desp_d),
+                "km": km_d,
+                "qtd_lancamentos": len(df_d),
+                "qtd_turnos": qtd_turnos_d,
+                "fechado": fechado_d,
+            }
+
+        total_fat_painel = somar_dinheiro([r["receitas"] for r in resumo_painel.values()])
+        total_lucro_painel = somar_dinheiro([r["lucro"] for r in resumo_painel.values()])
+        qtd_abertos_painel = sum(1 for r in resumo_painel.values() if not r["fechado"])
+        qtd_fechados_painel = len(resumo_painel) - qtd_abertos_painel
+        with st.container(border=True):
+            st.markdown(f"##### 📋 Resumo do período — {ini_painel.strftime('%d/%m/%Y')} a {hoje_painel.strftime('%d/%m/%Y')}")
+            p1, p2, p3, p4 = st.columns(4)
+            p1.metric("🟢 Dias abertos", qtd_abertos_painel)
+            p2.metric("🔒 Dias fechados", qtd_fechados_painel)
+            p3.metric("💵 Faturamento", formata_real(total_fat_painel))
+            p4.metric("💰 Lucro", formata_real(total_lucro_painel))
+
+        for d_painel in sorted(resumo_painel, reverse=True):
+            r = resumo_painel[d_painel]
+            with st.container(border=True):
+                st.markdown(
+                    f"**{d_painel.strftime('%d/%m/%Y')}** ({DIAS_SEMANA_PT[d_painel.weekday()]}) — "
+                    + ("🔒 **Fechado**" if r["fechado"] else "🟢 **Aberto**")
+                )
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("Faturamento", formata_real(r["receitas"]))
+                c2.metric("Despesas", formata_real(r["despesas"]))
+                c3.metric("Lucro", formata_real(r["lucro"]))
+                c4.metric("KM", formata_km(r["km"]))
+                st.caption(f"{r['qtd_lancamentos']} lançamento(s) · {r['qtd_turnos']} turno(s)")
+                b1, b2 = st.columns(2)
+                with b1:
+                    if st.button("✏️ Abrir o dia", key=f"painel_abrir_{d_painel.isoformat()}", use_container_width=True):
+                        st.session_state["data_operacao"] = d_painel
+                        st.session_state["date_ver"] += 1
+                        ir_para_tela("inicio")
+                with b2:
+                    if not r["fechado"]:
+                        if st.button("🏁 Fechar o dia", key=f"painel_fechar_{d_painel.isoformat()}", type="primary", use_container_width=True):
+                            st.session_state["data_operacao"] = d_painel
+                            st.session_state["date_ver"] += 1
+                            ir_para_tela("concluir")
+                    else:
+                        st.caption("Para corrigir: abra o dia e, na tela **Concluir o dia**, use **Corrigir o dia**.")
 
 # --------------------------------------------------------------
 # TELA 1: TURNOS DE TRABALHO (QUILOMETRAGEM)
@@ -2144,8 +2980,13 @@ elif tela_atual == "turnos":
                 with c_btnf:
                     st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
                     btn_fechar_t = st.form_submit_button("🏁 Pausar / Fechar turno", type="primary", use_container_width=True)
-                # Hora de término opcional (item N9): alimenta o ganho por hora.
-                input_hora_fim = st.text_input("Hora de término (opcional):", placeholder="Ex: 18:45", key="hora_fim_turno")
+                # Hora de término opcional (item N9 + auditoria 3, item
+                # A3-06): campo de SELEÇÃO de horário (st.time_input),
+                # sem texto livre — não existe mais "hora digitada
+                # errada sumindo em silêncio". Vazio = turno sem hora,
+                # como antes. O valor volta como objeto time ou None e
+                # vai direto para a gravação, sem conversão de texto.
+                input_hora_fim = st.time_input("Hora de término (opcional):", value=None, key="hora_fim_turno")
 
                 if btn_fechar_t:
                     val_kf = converter_km_inteiro(input_km_fim)
@@ -2153,11 +2994,24 @@ elif tela_atual == "turnos":
                         st.error("Informe uma quilometragem final válida (número inteiro).")
                     elif val_kf < km_ini_ativo:
                         st.error(f"O KM final não pode ser menor que o inicial ({km_ini_ativo:,} km).".replace(",", "."))
+                    elif (val_kf - km_ini_ativo) > 2000 and not st.session_state.pop(f"conf_salto_km_{id_aberto}_{val_kf}", False):
+                        # Salto absurdo num turno só (auditoria 3, item A3-01):
+                        # mais de 2.000 km rodados num único turno quase sempre
+                        # é erro de digitação do odômetro — mostra o aviso e
+                        # pede um segundo clique para confirmar, sem travar
+                        # (mesmo espírito do aviso do item C9, que só olhava
+                        # para baixo).
+                        st.session_state[f"conf_salto_km_{id_aberto}_{val_kf}"] = True
+                        st.warning(
+                            f"⚠️ Este fechamento dá **{(val_kf - km_ini_ativo):,} km rodados** num turno só — é muita coisa. "
+                            "Confira o odômetro digitado. Se estiver certo mesmo, clique em **Pausar / Fechar turno** de novo para confirmar.".replace(",", ".")
+                        )
                     else:
                         km_rodado_calc = val_kf - km_ini_ativo
-                        fechar_turno(id_aberto, val_kf, km_rodado_calc, USUARIO_ID, converter_hora(input_hora_fim))
-                        st.session_state["msg_sucesso"] = f"Turno finalizado! +{km_rodado_calc} km computados."
-                        st.rerun()
+                        # A3-12: só comemora se a gravação voltou True.
+                        if fechar_turno(id_aberto, val_kf, km_rodado_calc, USUARIO_ID, input_hora_fim):
+                            st.session_state["msg_sucesso"] = f"Turno finalizado! +{km_rodado_calc} km computados."
+                            st.rerun()
         else:
             with st.form("form_abrir_turno"):
                 c_ki, c_btni = st.columns([2, 1])
@@ -2168,8 +3022,12 @@ elif tela_atual == "turnos":
                 with c_btni:
                     st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
                     btn_abrir_t = st.form_submit_button("🟢 Iniciar novo turno", type="primary", use_container_width=True)
-                # Hora de início opcional (item N9): alimenta o ganho por hora.
-                input_hora_ini = st.text_input("Hora de início (opcional):", placeholder="Ex: 07:30", key="hora_ini_turno")
+                # Hora de início opcional (item N9 + auditoria 3, item
+                # A3-06): campo de SELEÇÃO de horário (st.time_input),
+                # sem texto livre — vazio = turno sem hora, como antes.
+                # O valor volta como objeto time ou None e vai direto
+                # para a gravação, sem conversão de texto.
+                input_hora_ini = st.time_input("Hora de início (opcional):", value=None, key="hora_ini_turno")
 
                 if btn_abrir_t:
                     val_ki = converter_km_inteiro(input_km_ini)
@@ -2208,9 +3066,10 @@ elif tela_atual == "turnos":
                                 }
                                 st.rerun()
                             else:
-                                abrir_novo_turno(data_atual, val_ki, USUARIO_ID, converter_hora(input_hora_ini))
-                                st.session_state["msg_sucesso"] = f"Turno iniciado em {val_ki:,} km!".replace(",", ".")
-                                st.rerun()
+                                # A3-12: só comemora se a gravação voltou True.
+                                if abrir_novo_turno(data_atual, val_ki, USUARIO_ID, input_hora_ini):
+                                    st.session_state["msg_sucesso"] = f"Turno iniciado em {val_ki:,} km!".replace(",", ".")
+                                    st.rerun()
 
 # --------------------------------------------------------------
 # TELA 2: GANHOS E CUSTOS DO DIA
@@ -2427,6 +3286,16 @@ elif tela_atual == "concluir":
                             key=f"pend_desp_fech_{data_str_chave}_{seq_fech}_{cat}"
                         )
 
+                # Litros do abastecimento (item A3-N3) no fechamento do
+                # dia: campo opcional ao lado do Combustível pendente.
+                litros_fech_txt = ""
+                if "Combustível" in campos_pendentes_desp_fech:
+                    litros_fech_txt = st.text_input(
+                        "Litros do Combustível (opcional):",
+                        placeholder="Ex: 38,5",
+                        key=f"fech_litros_comb_{data_str_chave}_{seq_fech}"
+                    )
+
                 col_odf1, col_odf2 = st.columns([1.2, 2])
                 with col_odf1:
                     val_outro_desp_fech = st.text_input(
@@ -2475,7 +3344,12 @@ elif tela_atual == "concluir":
                             if v < 0:
                                 erros_valor.append(f"Valor inválido em «{cat}». Use números como 45,50.")
                             elif v > 0:
-                                novos_itens.append({"tipo": "Despesa", "categoria": cat, "descricao": "", "valor": v})
+                                item_desp_fech = {"tipo": "Despesa", "categoria": cat, "descricao": "", "valor": v}
+                                if cat == "Combustível":
+                                    v_litros_fech = converter_valor(litros_fech_txt) if litros_fech_txt.strip() else 0.0
+                                    if v_litros_fech > 0:
+                                        item_desp_fech["litros"] = v_litros_fech
+                                novos_itens.append(item_desp_fech)
                         v_outro_desp_num = converter_valor(val_outro_desp_fech)
                         if v_outro_desp_num < 0:
                             erros_valor.append("Valor inválido em «Outro custo». Use números como 45,50.")
@@ -2508,13 +3382,17 @@ elif tela_atual == "concluir":
                         elif not novos_itens and not categorias_lancadas_hoje and total_km_dia == 0:
                             st.warning("Registre pelo menos um lançamento ou um turno de KM antes de concluir o dia.")
                         else:
-                            if novos_itens:
-                                salvar_fechamento_em_lote(data_atual, novos_itens, USUARIO_ID)
-                            marcar_dia_fechado_banco(data_atual, USUARIO_ID)
-                            st.session_state[f"modo_edicao_{data_str_chave}"] = False
-                            st.session_state["form_seq"] += 1
-                            st.session_state["msg_sucesso"] = f"Dia {data_atual.strftime('%d/%m/%Y')} concluído com sucesso!"
-                            st.rerun()
+                            # Auditoria 3, item A3-12: lançamentos do
+                            # fechamento + marca de dia concluído numa
+                            # transação SÓ (concluir_dia_em_lote) — antes
+                            # eram duas gravações separadas e uma falha no
+                            # meio deixava o dia aberto com os lançamentos
+                            # dentro. Só comemora se voltou True.
+                            if concluir_dia_em_lote(data_atual, novos_itens, USUARIO_ID):
+                                st.session_state[f"modo_edicao_{data_str_chave}"] = False
+                                st.session_state["form_seq"] += 1
+                                st.session_state["msg_sucesso"] = f"Dia {data_atual.strftime('%d/%m/%Y')} concluído com sucesso!"
+                                st.rerun()
 
             if st.button("🔴 Ir para Despesas do dia", key="concluir_ir_despesas", use_container_width=True):
                 ir_para_tela("despesas")
@@ -2588,6 +3466,16 @@ elif tela_atual == "despesas":
                         key=f"pend_desp_{data_str_chave}_{seq_desp}_{cat}"
                     )
 
+            # Litros do abastecimento (item A3-N3) no lançamento rápido:
+            # campo opcional ao lado do Combustível pendente.
+            litros_desp_txt = ""
+            if "Combustível" in campos_pendentes_desp:
+                litros_desp_txt = st.text_input(
+                    "Litros do Combustível (opcional):",
+                    placeholder="Ex: 38,5",
+                    key=f"desp_litros_comb_{data_str_chave}_{seq_desp}"
+                )
+
             col_od1, col_od2 = st.columns([1.2, 2])
             with col_od1:
                 val_outro_desp = st.text_input(
@@ -2611,13 +3499,27 @@ elif tela_atual == "despesas":
                     if v < 0:
                         erros_valor.append(f"Valor inválido em «{cat}». Use números como 45,50.")
                     elif v > 0:
-                        novas_despesas.append({"tipo": "Despesa", "categoria": cat, "descricao": "", "valor": v})
+                        item_desp_rap = {"tipo": "Despesa", "categoria": cat, "descricao": "", "valor": v}
+                        if cat == "Combustível":
+                            v_litros_desp = converter_valor(litros_desp_txt) if litros_desp_txt.strip() else 0.0
+                            if v_litros_desp > 0:
+                                item_desp_rap["litros"] = v_litros_desp
+                        novas_despesas.append(item_desp_rap)
 
                 v_outro_num = converter_valor(val_outro_desp)
                 if v_outro_num < 0:
                     erros_valor.append("Valor inválido em «Outro custo». Use números como 45,50.")
                 elif v_outro_num > 0:
-                    novas_despesas.append({"tipo": "Despesa", "categoria": "Outro", "descricao": obs_outro_desp.strip(), "valor": v_outro_num})
+                    # Pendência conhecida, corrigida agora: o nome
+                    # escrito vira a CATEGORIA, igual ao fechamento do
+                    # dia (item C5) e à despesa avulsa — antes este
+                    # formulário gravava a categoria literal "Outro" e o
+                    # nome ia para a observação, sumindo dos relatórios.
+                    nome_outro_desp = obs_outro_desp.strip()
+                    if not nome_outro_desp:
+                        erros_valor.append("Informe o nome do outro custo em «Especifique o outro custo».")
+                    else:
+                        novas_despesas.append({"tipo": "Despesa", "categoria": nome_outro_desp, "descricao": "", "valor": v_outro_num})
 
                 # Proteção contra duplicado em lote (item N6), igual à do
                 # fechamento: item idêntico a um já lançado hoje é barrado.
@@ -2636,10 +3538,11 @@ elif tela_atual == "despesas":
                 elif not novas_despesas:
                     st.warning("Informe pelo menos uma despesa para salvar.")
                 else:
-                    salvar_fechamento_em_lote(data_atual, novas_despesas, USUARIO_ID)
-                    st.session_state["form_seq"] += 1
-                    st.session_state["msg_sucesso"] = f"{len(novas_despesas)} despesa(s) salva(s) com sucesso!"
-                    st.rerun()
+                    # A3-12: só comemora se a gravação voltou True.
+                    if salvar_fechamento_em_lote(data_atual, novas_despesas, USUARIO_ID):
+                        st.session_state["form_seq"] += 1
+                        st.session_state["msg_sucesso"] = f"{len(novas_despesas)} despesa(s) salva(s) com sucesso!"
+                        st.rerun()
 
         with st.expander("➕ Lançar nova despesa avulsa (inclusive em categoria já registrada)"):
             with st.form(f"form_desp_avulsa_{data_str_chave}_{seq_desp}"):
@@ -2650,6 +3553,9 @@ elif tela_atual == "despesas":
                     val_avulsa = st.text_input("Valor (R$):", placeholder="Ex: 50,00", key=f"val_avulsa_desp_{data_str_chave}_{seq_desp}")
                 cat_avulsa_outro = st.text_input("Se escolheu 'Outro', especifique a categoria:", placeholder="Ex: Estacionamento, Lanche...", key=f"outro_avulsa_desp_{data_str_chave}_{seq_desp}")
                 obs_avulsa = st.text_input("Observação (opcional):", placeholder="Ex: Posto Shell, 2º abastecimento...", key=f"obs_avulsa_desp_{data_str_chave}_{seq_desp}")
+                # Litros do abastecimento (item A3-N3) na despesa avulsa:
+                # só valem quando a categoria final é Combustível.
+                litros_avulsa = st.text_input("Litros abastecidos (opcional, só vale para Combustível):", placeholder="Ex: 38,5", key=f"litros_avulsa_desp_{data_str_chave}_{seq_desp}")
                 # Sugestão de categorias livres já usadas (item N7).
                 sug_desp_av = "(usar o nome digitado)"
                 livres_desp_av = categorias_livres_usuario(USUARIO_ID, "Despesa")
@@ -2666,17 +3572,20 @@ elif tela_atual == "despesas":
                         st.error("Informe o nome da categoria 'Outro'.")
                     else:
                         # Proteção contra duplicado/valor estranho (item N6).
+                        v_litros_av = converter_valor(litros_avulsa) if litros_avulsa.strip() else 0.0
+                        litros_av_final = v_litros_av if (cat_final_av == "Combustível" and v_litros_av > 0) else None
                         aviso_est_av = aviso_lancamento_estranho(data_atual, "Despesa", cat_final_av, v_av, USUARIO_ID)
                         if aviso_est_av:
                             st.session_state["confirmar_lancamento_estranho"] = {
                                 "mensagem": aviso_est_av,
-                                "dados": {"data": data_atual, "tipo": "Despesa", "categoria": cat_final_av, "descricao": obs_avulsa.strip(), "valor": v_av},
+                                "dados": {"data": data_atual, "tipo": "Despesa", "categoria": cat_final_av, "descricao": obs_avulsa.strip(), "valor": v_av, "litros": litros_av_final},
                             }
-                        else:
-                            inserir_registro_avulso(data_atual, "Despesa", cat_final_av, obs_avulsa.strip(), v_av, USUARIO_ID)
+                            st.rerun()
+                        elif inserir_registro_avulso(data_atual, "Despesa", cat_final_av, obs_avulsa.strip(), v_av, USUARIO_ID, litros_av_final):
+                            # A3-12: só comemora se a gravação voltou True.
                             st.session_state["form_seq"] += 1
                             st.session_state["msg_sucesso"] = f"Despesa de {formata_real(v_av)} gravada com sucesso!"
-                        st.rerun()
+                            st.rerun()
 
         if not despesas_hoje.empty:
             st.markdown("---")
@@ -2797,29 +3706,63 @@ elif tela_atual == "indicadores":
     else:
         df_tab = df_f.copy()
 
-    tot_rec = df_tab[df_tab["tipo"] == "Receita"]["valor"].sum() if not df_tab.empty else 0.0
-    tot_desp = df_tab[df_tab["tipo"] == "Despesa"]["valor"].sum() if not df_tab.empty else 0.0
-    lucro = tot_rec - tot_desp
+    # Totais em Decimal (limpeza interna): mesma soma, sem o erro de
+    # centavos do float — os números exibidos não mudam.
+    tot_rec = somar_dinheiro(df_tab[df_tab["tipo"] == "Receita"]["valor"]) if not df_tab.empty else 0.0
+    tot_desp = somar_dinheiro(df_tab[df_tab["tipo"] == "Despesa"]["valor"]) if not df_tab.empty else 0.0
+    lucro = diferenca_dinheiro(tot_rec, tot_desp)
     margem = (lucro / tot_rec * 100) if tot_rec > 0 else 0.0
     tot_km = int(round(df_km_f["km_rodado"].dropna().sum())) if not df_km_f.empty else 0
     rec_km = (tot_rec / tot_km) if tot_km > 0 else 0.0
     custo_km = (tot_desp / tot_km) if tot_km > 0 else 0.0
     lucro_km = (lucro / tot_km) if tot_km > 0 else 0.0
 
-    # Comparativo com o período anterior (auditoria 2, item N1): mesmo número
-    # de dias, terminando no dia anterior ao início do período atual. Usa só
-    # os dados que já existem, buscados com as mesmas funções de sempre.
-    qtd_dias_periodo = (d_fim - d_inicio).days + 1
-    d_fim_ant = d_inicio - timedelta(days=1)
-    d_inicio_ant = d_fim_ant - timedelta(days=qtd_dias_periodo - 1)
+    # Comparativo com o período anterior (auditoria 2, item N1 +
+    # auditoria 3, item A3-08): nos períodos de CALENDÁRIO (Semanal,
+    # Mensal, Anual), a comparação é com o MESMO PEDAÇO do período
+    # anterior — do início dele até o mesmo dia em que o atual está.
+    # Antes, o período anterior entrava INTEIRO contra um atual ainda
+    # pela metade, e a seta mostrava uma "queda" que era só o mês não
+    # ter acabado. Nos demais períodos (Hoje, Ontem, 7 dias, 30 dias,
+    # Tudo, Personalizado), segue a janela rolante de sempre: mesmo
+    # número de dias, terminando na véspera do período atual.
+    if periodo_selecionado == "Mensal":
+        # Mês anterior, do dia 1 até o mesmo dia do mês (ou o último dia
+        # dele, se o mês anterior for mais curto).
+        if hoje.month == 1:
+            prim_ant = date(hoje.year - 1, 12, 1)
+            ult_ant = date(hoje.year - 1, 12, 31)
+        else:
+            prim_ant = date(hoje.year, hoje.month - 1, 1)
+            ult_ant = date(hoje.year, hoje.month, 1) - timedelta(days=1)
+        d_inicio_ant = prim_ant
+        d_fim_ant = min(prim_ant + timedelta(days=hoje.day - 1), ult_ant)
+    elif periodo_selecionado == "Semanal":
+        # Semana anterior, da segunda-feira até o mesmo dia da semana.
+        seg_ant = d_inicio - timedelta(days=7)
+        d_inicio_ant = seg_ant
+        d_fim_ant = seg_ant + timedelta(days=hoje.weekday())
+    elif periodo_selecionado == "Anual":
+        # Ano anterior, de 1º de janeiro até a mesma data de hoje
+        # (29/02 vira 28/02 em ano não bissexto).
+        try:
+            mesma_data_ant = date(hoje.year - 1, hoje.month, hoje.day)
+        except ValueError:
+            mesma_data_ant = date(hoje.year - 1, 2, 28)
+        d_inicio_ant = date(hoje.year - 1, 1, 1)
+        d_fim_ant = mesma_data_ant
+    else:
+        qtd_dias_periodo = (d_fim - d_inicio).days + 1
+        d_fim_ant = d_inicio - timedelta(days=1)
+        d_inicio_ant = d_fim_ant - timedelta(days=qtd_dias_periodo - 1)
     df_f_ant = carregar_dados(USUARIO_ID, d_inicio_ant, d_fim_ant)
     if cats_ativas is not None and not df_f_ant.empty:
         # O comparativo usa o mesmo filtro de categorias do período atual (C6).
         df_f_ant = df_f_ant[df_f_ant["categoria"].isin(set(cats_ativas))]
     df_km_f_ant = carregar_turnos_km(USUARIO_ID, d_inicio_ant, d_fim_ant)
-    tot_rec_ant = df_f_ant[df_f_ant["tipo"] == "Receita"]["valor"].sum() if not df_f_ant.empty else 0.0
-    tot_desp_ant = df_f_ant[df_f_ant["tipo"] == "Despesa"]["valor"].sum() if not df_f_ant.empty else 0.0
-    lucro_ant = tot_rec_ant - tot_desp_ant
+    tot_rec_ant = somar_dinheiro(df_f_ant[df_f_ant["tipo"] == "Receita"]["valor"]) if not df_f_ant.empty else 0.0
+    tot_desp_ant = somar_dinheiro(df_f_ant[df_f_ant["tipo"] == "Despesa"]["valor"]) if not df_f_ant.empty else 0.0
+    lucro_ant = diferenca_dinheiro(tot_rec_ant, tot_desp_ant)
     tot_km_ant = int(round(df_km_f_ant["km_rodado"].dropna().sum())) if not df_km_f_ant.empty else 0
     rec_km_ant = (tot_rec_ant / tot_km_ant) if tot_km_ant > 0 else 0.0
     custo_km_ant = (tot_desp_ant / tot_km_ant) if tot_km_ant > 0 else 0.0
@@ -2856,21 +3799,49 @@ elif tela_atual == "indicadores":
     # Combustível por km e peso de cada custo (auditoria 2, item N5): o
     # combustível separado do custo total, e cada despesa como % da receita.
     if tot_km > 0:
-        comb_total = float(df_tab[df_tab["categoria"] == "Combustível"]["valor"].sum()) if not df_tab.empty else 0.0
+        comb_total = somar_dinheiro(df_tab[df_tab["categoria"] == "Combustível"]["valor"]) if not df_tab.empty else 0.0
         st.metric("⛽ Combustível/KM", formata_real(comb_total / tot_km))
+    # Consumo do carro (auditoria 3, item A3-N3): km por litro e preço
+    # médio do litro, a partir dos litros lançados nas despesas de
+    # Combustível do período. Sem litro lançado, os cartões não aparecem.
+    if tot_km > 0 and not df_tab.empty and "litros" in df_tab.columns:
+        litros_serie = pd.to_numeric(df_tab.loc[df_tab["categoria"] == "Combustível", "litros"], errors="coerce")
+        litros_periodo = float(litros_serie.dropna().sum())
+        if litros_periodo > 0:
+            comb_total_litros = somar_dinheiro(df_tab[df_tab["categoria"] == "Combustível"]["valor"])
+            cc1, cc2 = st.columns(2)
+            cc1.metric("⛽ Consumo médio", f"{tot_km / litros_periodo:.1f}".replace(".", ",") + " km/l")
+            cc2.metric("⛽ Preço médio do litro", formata_real(comb_total_litros / litros_periodo))
     if tot_rec > 0 and not df_tab.empty:
         pesos_custos = df_tab[df_tab["tipo"] == "Despesa"].groupby("categoria")["valor"].sum().sort_values(ascending=False)
         if not pesos_custos.empty:
             st.caption("**Peso de cada custo sobre a receita do período:**")
             st.markdown(" · ".join(f"**{cat}**: {float(val) / tot_rec * 100:.1f}%" for cat, val in pesos_custos.items()))
 
-    # Ganho por hora no período (item N9): só com turno que tenha hora
-    # inicial e final lançadas; sem hora, a métrica não aparece.
-    horas_periodo = calcular_horas_turnos(df_km_f)
+    # Ganho por hora no período (item N9 + auditoria 3, item A3-05): a
+    # conta usa a base coerente — só entram os dias em que TODOS os
+    # turnos fechados têm hora, com o lucro e as horas desses mesmos
+    # dias (antes, o lucro do período inteiro era dividido pelas horas
+    # parciais). Dia fora da base aparece no aviso de conta parcial.
+    lucro_por_dia_ind = {}
+    if not df_tab.empty:
+        for _dia_ind, _grp_ind in df_tab.groupby(df_tab["data"].dt.date):
+            lucro_por_dia_ind[_dia_ind] = diferenca_dinheiro(
+                somar_dinheiro(_grp_ind[_grp_ind["tipo"] == "Receita"]["valor"]),
+                somar_dinheiro(_grp_ind[_grp_ind["tipo"] == "Despesa"]["valor"]),
+            )
+    horas_periodo, lucro_base_hora, turnos_fora_hora = calcular_base_lucro_por_hora(df_km_f, lucro_por_dia_ind)
     if horas_periodo > 0:
         h1, h2 = st.columns(2)
         h1.metric("🕒 Horas trabalhadas", f"{horas_periodo:.1f}".replace(".", ",") + " h")
-        h2.metric("💵 Lucro por hora", formata_real(lucro / horas_periodo))
+        h2.metric("💵 Lucro por hora", formata_real(lucro_base_hora / horas_periodo))
+    if turnos_fora_hora > 0:
+        st.warning(f"⚠️ **Lucro por hora parcial:** {turnos_fora_hora} turno(s) ficaram fora da conta — e o lucro dos dias deles também não entrou — porque algum turno fechado do dia estava sem hora de início ou de término.")
+    # Auditoria 3, item A3-07: turno com mais de 18 horas calculadas é
+    # quase sempre erro de digitação na hora final — aviso visível.
+    qtd_suspeitos_ind = contar_turnos_horas_suspeitas(df_km_f)
+    if qtd_suspeitos_ind > 0:
+        st.warning(f"⚠️ {qtd_suspeitos_ind} turno(s) do período têm **mais de 18 horas calculadas** — confira as horas deles na tela **Turnos de trabalho**; um erro de digitação na hora final costuma ser a causa.")
 
     # Meta mensal de lucro com barra de progresso (auditoria 2, item N8).
     meta_lucro = obter_meta_lucro_mensal(USUARIO_ID)
@@ -2894,7 +3865,10 @@ elif tela_atual == "indicadores":
             df_mes_meta = df_mes_meta[df_mes_meta["categoria"].isin(set(cats_ativas))]
         lucro_mes_meta = 0.0
         if not df_mes_meta.empty:
-            lucro_mes_meta = float(df_mes_meta[df_mes_meta["tipo"] == "Receita"]["valor"].sum()) - float(df_mes_meta[df_mes_meta["tipo"] == "Despesa"]["valor"].sum())
+            lucro_mes_meta = diferenca_dinheiro(
+                somar_dinheiro(df_mes_meta[df_mes_meta["tipo"] == "Receita"]["valor"]),
+                somar_dinheiro(df_mes_meta[df_mes_meta["tipo"] == "Despesa"]["valor"]),
+            )
         pct_meta = (lucro_mes_meta / meta_lucro * 100) if meta_lucro > 0 else 0.0
         st.markdown(f"🎯 **Meta do mês:** {formata_real(lucro_mes_meta)} de {formata_real(meta_lucro)} ({pct_meta:.0f}%)")
         st.progress(min(max(lucro_mes_meta / meta_lucro, 0.0), 1.0))
@@ -2962,7 +3936,12 @@ elif tela_atual == "indicadores":
                 dossie_txt = gerar_dossie_ia(df_tab, df_km_f, d_inicio, d_fim)
                 st.download_button(label="🤖 Baixar Dossiê para IA (.md)", data=dossie_txt.encode('utf-8'), file_name="dossie_ia.md", mime="text/markdown", type="primary", use_container_width=True)
     else:
-        st.info("Nenhum lançamento no período.")
+        # Auditoria 3, item A3-19: período só com km (turnos sem
+        # lançamento) não é "nada aqui" — a mensagem diz o que há.
+        if tot_km > 0:
+            st.info("Sem lançamentos financeiros neste período (só quilometragem registrada).")
+        else:
+            st.info("Nenhum lançamento no período.")
 
 else:
     ir_para_tela("inicio")
