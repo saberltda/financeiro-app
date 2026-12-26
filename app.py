@@ -717,7 +717,7 @@ with c_sair:
 
 # Nomenclaturas
 OPCOES_RECEITA_FIXAS = ["Uber sem pedágios", "99 com pedágios", "Pedágio Uber", "Particular"]
-OPCOES_DESPESA_FIXAS = ["Combustível", "Lavagem", "SemParar do dia"]
+OPCOES_DESPESA_FIXAS = ["Combustível", "Lavagem", "Tag de Pedágio"]
 
 OPCOES_RECEITA_FORM = OPCOES_RECEITA_FIXAS + ["Outro"]
 OPCOES_DESPESA_FORM = OPCOES_DESPESA_FIXAS + ["Outro"]
@@ -1895,7 +1895,7 @@ def gerar_dossie_ia(df_periodo, df_km_periodo, d_ini, d_end):
         "### REGRAS CONTÁBEIS IMPORTANTES:",
         "- **99 com pedágios:** Já embute o reembolso dos pedágios.",
         "- **Uber sem pedágios:** Não inclui pedágios (estes estão sob 'Pedágio Uber').",
-        "- **SemParar do dia / Pedágios:** Custo real pago pelo motorista. Não deduza pedágios duas vezes.",
+        "- **Tag de Pedágio / Pedágios:** Custo real pago pelo motorista. Não deduza pedágios duas vezes.",
         "",
         "---",
         "## 1. RESUMO EXECUTIVO DO PERÍODO",
