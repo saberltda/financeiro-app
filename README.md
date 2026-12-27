@@ -1,8 +1,8 @@
-# Saber Uber99 — o que é este pacote e como ele funciona
+# Suber — o que é este pacote e como ele funciona
 
 ## O que é o sistema
 
-O **Saber Uber99** é um controle financeiro feito para quem trabalha
+O **Suber** é um controle financeiro feito para quem trabalha
 dirigindo com Uber e 99: a pessoa lança os ganhos, os custos, os
 quilômetros e os horários dos turnos, conclui o dia, e o sistema
 devolve os números que importam — lucro do dia e do mês, valor por km,
