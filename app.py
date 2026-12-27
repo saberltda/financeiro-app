@@ -28,10 +28,10 @@ from reportlab.pdfgen import canvas
 # erro de banco não some mais em silêncio — fica gravado no log para
 # investigar, em vez de a tela só mostrar "tente novamente".
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("saber_uber99")
+logger = logging.getLogger("suber")
 
 st.set_page_config(
-    page_title="Saber Uber99", 
+    page_title="Suber", 
     page_icon="🚗", 
     layout="wide",
     initial_sidebar_state="collapsed"
@@ -529,7 +529,7 @@ def verificar_login():
     col_vazia1, col_centro, col_vazia2 = st.columns([1, 2.5, 1])
     with col_centro:
         st.markdown("<div style='height: 40px;'></div>", unsafe_allow_html=True)
-        st.markdown("<h3 style='text-align: center;'>🔒 Saber Uber99</h3>", unsafe_allow_html=True)
+        st.markdown("<h3 style='text-align: center;'>🔒 Suber</h3>", unsafe_allow_html=True)
         st.caption("<p style='text-align: center;'>Digite seu e-mail e senha cadastrados:</p>", unsafe_allow_html=True)
 
         with st.form("form_login_seguro"):
@@ -674,7 +674,7 @@ def modal_alterar_senha(user_id):
 # Barra Superior
 c_titulo, c_senha, c_todos, c_sair = st.columns([4.2, 1.3, 1.9, 0.9])
 with c_titulo:
-    st.title("🚗 Saber Uber99")
+    st.title("🚗 Suber")
     st.caption(f"👤 Conectado como: **{NOME_EXIBICAO}**")
 with c_senha:
     st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
@@ -1635,7 +1635,7 @@ class NumeracaoCanvas(canvas.Canvas):
         self.setStrokeColor(colors.HexColor("#CBD5E1"))
         self.setLineWidth(0.5)
         self.line(1.5 * cm, 1.2 * cm, 19.5 * cm, 1.2 * cm)
-        texto_rodape = f"Saber Uber99 — Relatório Operacional Financeiro | Página {self._pageNumber} de {total_paginas}"
+        texto_rodape = f"Suber — Relatório Operacional Financeiro | Página {self._pageNumber} de {total_paginas}"
         self.drawRightString(19.5 * cm, 0.8 * cm, texto_rodape)
         self.drawString(1.5 * cm, 0.8 * cm, "Documento confidencial gerado eletronicamente")
         self.restoreState()
@@ -1693,7 +1693,7 @@ def gerar_relatorio_pdf(df_periodo, df_km_periodo, d_ini, d_end, nome_motorista)
     # na primeira linha do documento que o motorista guarda e mostra.
     header_data = [
         [
-            Paragraph("Saber Uber99", style_titulo),
+            Paragraph("Suber", style_titulo),
             Paragraph(f"<b>Período:</b> {d_ini.strftime('%d/%m/%Y')} até {d_end.strftime('%d/%m/%Y')}<br/><b>Motorista:</b> {xml_escape(str(nome_motorista))}<br/><b>Emissão:</b> {datetime.now(FUSO_SP).strftime('%d/%m/%Y %H:%M')}", style_sub)
         ]
     ]
@@ -2785,7 +2785,7 @@ if tela_atual == "inicio":
                 dias_bkp = []
 
             payload_backup = {
-                "sistema": "Saber Uber99",
+                "sistema": "Suber",
                 "gerado_em": datetime.now(FUSO_SP).strftime("%d/%m/%Y %H:%M"),
                 "usuario": NOME_EXIBICAO,
                 "lancamentos": _registros_backup(df_bkp_lanc),
@@ -2798,7 +2798,7 @@ if tela_atual == "inicio":
             st.download_button(
                 label="📥 Baixar cópia completa (JSON)",
                 data=st.session_state["backup_json"].encode("utf-8"),
-                file_name=f"backup_saber_uber99_{obter_data_hoje().strftime('%Y%m%d')}.json",
+                file_name=f"backup_suber_{obter_data_hoje().strftime('%Y%m%d')}.json",
                 mime="application/json",
                 use_container_width=True,
             )
