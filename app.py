@@ -12,6 +12,7 @@ import extra_streamlit_components as stx
 import io
 import json
 import logging
+import time
 from xml.sax.saxutils import escape as xml_escape
 
 # Importações do ReportLab para o Relatório PDF
@@ -472,24 +473,48 @@ def verificar_login():
         return True
 
     # "Manter conectado" (item 43): sem usuário na sessão, tenta o
-    # bilhete guardado no navegador. A tentativa acontece NO MÁXIMO uma
-    # vez por sessão de verdade: o CookieManager pode devolver o
+    # bilhete guardado no navegador. O CookieManager pode devolver o
     # dicionário de cookies vazio na primeira passada (o componente
-    # ainda está carregando), então a tentativa só é dada por feita
-    # quando um token aparece — e esta função NUNCA chama rerun por
-    # causa do cookie (sem loop). Sem token, nenhuma consulta ao banco
-    # é feita. Achou sessão válida e não revogada: entra em silêncio.
-    # Não achou: cai na tela de login normal logo abaixo, que é a
-    # entrada garantida. O antigo login pelo endereço (?acesso=...)
-    # foi removido: endereço antigo com a chave não entra mais.
+    # ainda está carregando), então, enquanto a leitura não se
+    # resolve, a função mostra a tela de carregando e roda de novo no
+    # máximo 2 vezes (item 80; espera limitada, sem loop). Sem token,
+    # nenhuma consulta ao banco é feita. Achou sessão válida e não
+    # revogada: entra em silêncio. Não achou: cai na tela de login
+    # normal logo abaixo, que é a entrada garantida. O antigo login
+    # pelo endereço (?acesso=...) foi removido: endereço antigo com a
+    # chave não entra mais.
     if not st.session_state.get("_cookie_sessao_resolvido"):
         token_cookie = None
+        todos_cookies = None
         try:
             todos_cookies = cookie_manager.get_all()
             if todos_cookies:
                 token_cookie = todos_cookies.get(COOKIE_SESSAO_NOME)
         except Exception:
             token_cookie = None
+        if not token_cookie:
+            if todos_cookies:
+                # O componente já entregou os cookies desta visita e o
+                # bilhete não está entre eles: não há o que esperar.
+                st.session_state["_cookie_sessao_resolvido"] = True
+            else:
+                # O componente que lê o bilhete ainda pode estar
+                # carregando (ele devolve vazio na primeira passada).
+                # Em vez de desenhar a tela de login — que piscava na
+                # tela antes da entrada silenciosa, item 80 —, mostra
+                # só a tela de carregando e roda de novo, no máximo 2
+                # vezes. Se o bilhete não aparecer nessas passadas, cai
+                # na tela de login normal logo abaixo: a entrada por
+                # e-mail e senha segue garantida.
+                passadas_espera = st.session_state.get("_cookie_espera_passadas", 0)
+                if passadas_espera < 2:
+                    st.session_state["_cookie_espera_passadas"] = passadas_espera + 1
+                    st.markdown("<div style='height: 40px;'></div>", unsafe_allow_html=True)
+                    st.markdown("<h3 style='text-align: center;'>🚗 Suber</h3>", unsafe_allow_html=True)
+                    with st.spinner("Carregando..."):
+                        time.sleep(1.2)
+                    st.rerun()
+                st.session_state["_cookie_sessao_resolvido"] = True
         if token_cookie:
             st.session_state["_cookie_sessao_resolvido"] = True
             user_cookie = buscar_usuario_por_token_sessao(token_cookie)
