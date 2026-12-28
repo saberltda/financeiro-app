@@ -1,0 +1,11 @@
+# Tema visual do Ubiliza (item 82 do MUDANCAS.md)
+# Paleta: verde-esmeralda como cor principal, fundo cinza bem
+# claro, cartões brancos e texto grafite. Só aparência — apagar
+# este arquivo volta o sistema ao tema padrão do Streamlit.
+[theme]
+base = "light"
+primaryColor = "#0E7A5F"
+backgroundColor = "#F3F5F4"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#1F2937"
+font = "sans serif"
