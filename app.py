@@ -43,43 +43,163 @@ FUSO_SP = ZoneInfo("America/Sao_Paulo")
 def obter_data_hoje():
     return datetime.now(FUSO_SP).date()
 
-# Oculta Share, Menu Streamlit, Rodapé e ajusta espaçamento do topo
+# ==============================================================
+# CAMADA VISUAL (item 82 do MUDANCAS.md) — só aparência.
+# Este bloco é o ÚNICO lugar de estilos do programa: esconde o
+# menu/rodapé padrão do Streamlit e aplica o desenho novo
+# (botões, cartões, campos e tabelas arredondados, respiro entre
+# as seções). Nenhuma regra daqui muda conta, dado ou fluxo —
+# para voltar ao visual anterior, basta trocar este bloco pelo
+# do backup e apagar o .streamlit/config.toml.
+# As cores combinam com o tema do .streamlit/config.toml:
+# verde-esmeralda #0E7A5F, fundo #F3F5F4, superfície #FFFFFF,
+# texto grafite #1F2937, bordas #E3E9E6.
+# ==============================================================
 st.markdown("""
 <style>
+    /* Some com o menu, o cabeçalho e o rodapé padrão do Streamlit */
     #MainMenu {visibility: hidden;}
     header {visibility: hidden;}
     footer {visibility: hidden;}
     div[data-testid="stDecoration"] {display: none;}
     div[data-testid="stToolbar"] {visibility: hidden; height: 0%; position: fixed;}
-    
+
+    /* Respiro geral da página */
     .block-container {
-        padding-top: 1.5rem !important;
-        padding-bottom: 2rem !important;
+        padding-top: 1.25rem !important;
+        padding-bottom: 2.5rem !important;
     }
 
+    /* Títulos mais firmes e com respiro */
+    h1 {
+        font-size: 1.85rem !important;
+        font-weight: 800 !important;
+        letter-spacing: -0.02em;
+        padding-bottom: 0.1rem;
+    }
+    h2, h3 { font-weight: 700 !important; letter-spacing: -0.01em; }
+    h4, h5 { font-weight: 700 !important; }
+
+    /* Botões: cantos bem arredondados, alvo de toque maior,
+       texto firme; o principal (primary) ganha sombra suave. */
+    .stButton button,
+    .stFormSubmitButton button,
+    .stDownloadButton button {
+        border-radius: 12px !important;
+        min-height: 48px;
+        font-weight: 600;
+        border: 1px solid #D8DFDB;
+        transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .stButton button:hover,
+    .stFormSubmitButton button:hover,
+    .stDownloadButton button:hover {
+        border-color: #0E7A5F;
+    }
+    .stButton button[kind="primary"],
+    .stFormSubmitButton button[kind="primaryFormSubmit"],
+    .stFormSubmitButton button[kind="primary"] {
+        background-color: #0E7A5F !important;
+        border-color: #0E7A5F !important;
+        color: #FFFFFF !important;
+        box-shadow: 0 2px 10px rgba(14, 122, 95, 0.28);
+    }
+    .stButton button[kind="primary"]:hover,
+    .stFormSubmitButton button[kind="primaryFormSubmit"]:hover,
+    .stFormSubmitButton button[kind="primary"]:hover {
+        background-color: #0A5F4A !important;
+        border-color: #0A5F4A !important;
+    }
+
+    /* Cartões de métrica: viram cartões de verdade — fundo branco,
+       borda suave, canto arredondado e sombra leve. */
+    div[data-testid="stMetric"] {
+        background-color: #FFFFFF;
+        border: 1px solid #E3E9E6;
+        border-radius: 14px;
+        padding: 14px 16px 12px 16px;
+        box-shadow: 0 1px 3px rgba(16, 24, 40, 0.05);
+    }
+    div[data-testid="stMetricLabel"] > div {
+        color: #64748B;
+        font-weight: 600;
+    }
     div[data-testid="stMetricValue"] > div {
         font-size: 1.35rem !important;
         font-weight: 700 !important;
+        color: #1F2937;
     }
-    .stButton button {
-        border-radius: 8px;
-        min-height: 44px;
+
+    /* Blocos com borda (st.container(border=True)): canto maior,
+       borda suave e sombra leve, combinando com os cartões. */
+    div[data-testid="stVerticalBlockBorderWrapper"] {
+        border-radius: 16px !important;
+        border-color: #E3E9E6 !important;
+        background-color: #FFFFFF;
+        box-shadow: 0 1px 3px rgba(16, 24, 40, 0.04);
     }
-    .card-fechamento-km {
-        padding: 14px 18px;
-        border-radius: 10px;
-        background-color: rgba(0, 204, 150, 0.08);
-        border: 1px solid rgba(0, 204, 150, 0.3);
-        margin-bottom: 12px;
+
+    /* Caixas que abrem e fecham (expander) no mesmo desenho */
+    div[data-testid="stExpander"] {
+        border: 1px solid #E3E9E6;
+        border-radius: 14px;
+        background-color: #FFFFFF;
+    }
+
+    /* Campos de preenchimento com cantos arredondados */
+    .stTextInput input,
+    .stNumberInput input,
+    .stDateInput input,
+    .stTextArea textarea {
+        border-radius: 10px !important;
+    }
+    .stSelectbox div[data-baseweb="select"] > div,
+    .stMultiSelect div[data-baseweb="select"] > div {
+        border-radius: 10px !important;
     }
     div[data-testid="stDateInput"] input {
         caret-color: transparent !important;
         cursor: pointer !important;
     }
 
+    /* Tabelas com cantos arredondados e borda suave */
+    div[data-testid="stDataFrame"] {
+        border: 1px solid #E3E9E6;
+        border-radius: 12px;
+        overflow: hidden;
+    }
+
+    /* Abas: texto firme e um pouco mais de respiro */
+    button[data-baseweb="tab"] {
+        font-weight: 600;
+        padding-top: 10px;
+        padding-bottom: 10px;
+    }
+
+    /* Avisos (info, sucesso, alerta, erro) arredondados */
+    div[data-testid="stAlert"] {
+        border-radius: 12px;
+    }
+
+    /* Barra lateral (quando aberta): fundo branco, borda suave */
+    section[data-testid="stSidebar"] {
+        background-color: #FFFFFF;
+        border-right: 1px solid #E3E9E6;
+    }
+
+    /* Cartão do fechamento de KM (classe antiga, mantida) */
+    .card-fechamento-km {
+        padding: 14px 18px;
+        border-radius: 12px;
+        background-color: rgba(14, 122, 95, 0.08);
+        border: 1px solid rgba(14, 122, 95, 0.3);
+        margin-bottom: 12px;
+    }
+
     /* Celular (tela estreita): fileiras de cartões de resumo (métricas)
        passam a caber 2 por linha, em vez de apertar 3–4 lado a lado.
-       Só vale para fileiras que contêm métricas; no computador nada muda. */
+       Só vale para fileiras que contêm métricas; no computador nada muda.
+       (Regra do item 1, mantida igual.) */
     @media (max-width: 640px) {
         div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) {
             flex-wrap: wrap !important;
@@ -88,6 +208,10 @@ st.markdown("""
         div[data-testid="stHorizontalBlock"]:has(div[data-testid="stMetric"]) > div[data-testid="column"] {
             flex: 1 1 44% !important;
             min-width: 44% !important;
+        }
+        .block-container {
+            padding-left: 0.9rem !important;
+            padding-right: 0.9rem !important;
         }
     }
 </style>
@@ -737,6 +861,10 @@ with c_sair:
         for _chave_sessao in list(st.session_state.keys()):
             del st.session_state[_chave_sessao]
         st.rerun()
+
+# Linha divisória visual (item 82): separa a barra superior do
+# conteúdo da tela. É só desenho — não muda fluxo nenhum.
+st.divider()
 
 # Nomenclaturas
 OPCOES_RECEITA_FIXAS = ["Uber sem pedágios", "99 com pedágios", "Pedágio Uber", "Particular"]
